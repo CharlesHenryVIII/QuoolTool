@@ -13,11 +13,13 @@ struct DataCollectionData;
 struct CitectData;
 struct NetworkData;
 struct ModiconData;
+struct CrimsonData;
 struct AppData {
     DataCollectionData* data_collection_data = nullptr;
     CitectData* citect_data = nullptr;
     NetworkData* network_data = nullptr;
     ModiconData* modicon_tag_data = nullptr;
+    CrimsonData* crimson_data = nullptr;
 };
 
 struct ImFont;

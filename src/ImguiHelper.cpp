@@ -8,6 +8,7 @@
 #include "Version.h"
 #include "Networking.h"
 #include "ModiconTagging.h"
+#include "Crimson.h"
 
 #include "SDL3/SDL.h"
 #include "ImGui/backends/imgui_impl_sdl3.h"
@@ -311,6 +312,11 @@ void ImguiMain(AppData& data)
                 ModiconImGui(*data.modicon_tag_data);
                 ImGui::EndTabItem();
             }
+            if (ImGui::BeginTabItem("Crimson OIT"))
+            {
+                CrimsonImGui(*data.crimson_data);
+                ImGui::EndTabItem();
+            }
             if (ImGui::BeginTabItem("Network"))
             {
                 NetworkImgui(*data.network_data);
@@ -396,6 +402,24 @@ void ImguiDrawDashedRect(ImDrawList* drawList, ImVec2 p_min, ImVec2 p_max, ImU32
     ImguiDrawDashedLine(drawList, tr, p_max, col, thickness, dash_len, dash_gap); // Right
     ImguiDrawDashedLine(drawList, p_max, bl, col, thickness, dash_len, dash_gap); // Bottom
     ImguiDrawDashedLine(drawList, bl, p_min, col, thickness, dash_len, dash_gap); // Left
+}
+
+i32 ImguiDynamicTextCallback(ImGuiInputTextCallbackData* data)
+{
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize)
+    {
+        ASSERT(data->UserData);
+        if (!data->UserData)
+            return 1;
+        std::string* string = (std::string*)data->UserData;
+        string->resize(data->BufTextLen);
+        data->Buf = string->data();
+    }
+    return 0;
+}
+bool ImguiInputTextDynamicSize(const char* title, const char* hint, std::string& s, ImGuiInputTextFlags flags)
+{
+    return ImGui::InputTextWithHint(title, hint, s.data(), s.capacity(), flags | ImGuiInputTextFlags_CallbackResize, ImguiDynamicTextCallback, &s);
 }
 
 bool ImguiEdit(SysIP4& a, bool align_right)

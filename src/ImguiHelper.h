@@ -14,6 +14,7 @@ void ImguiCenterWrappedText(const char* text, float start_position, float wrap_w
 void ImguiAlignForWidth(float width, float alignment = 0.5f);
 void ImguiDrawDashedLine(ImDrawList* drawList, ImVec2 p1, ImVec2 p2, ImU32 col, float thickness, float dash_len, float dash_gap);
 void ImguiDrawDashedRect(ImDrawList* drawList, ImVec2 p_min, ImVec2 p_max, ImU32 col, float thickness, float dash_len, float dash_gap);
+bool ImguiInputTextDynamicSize(const char* title, const char* hint, std::string& s, ImGuiInputTextFlags flags = ImGuiInputTextFlags_None);
 
 union SysIP4;
 //union SysIP6;

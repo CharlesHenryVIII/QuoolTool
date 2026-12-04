@@ -12,6 +12,7 @@
 #include "DataCollection.h"
 #include "stb/stb_image.h"
 #include "ModiconTagging.h"
+#include "Crimson.h"
 
 #include <stdio.h>
 #include <string>
@@ -118,6 +119,7 @@ i32 SysMain(i32 argc, char** argv)
     NetworkingInit(&app_data.network_data);
     CitectInit(&app_data.citect_data);
     ModiconInit(&app_data.modicon_tag_data);
+    CrimsonInit(&app_data.crimson_data);
     ImGuiIO& io = ImGui::GetIO(); (void)io;
     ImGuiStyle& style = ImGui::GetStyle();
     ThemesInit(g_theme_settings.color, g_theme_settings.style, ThemeColor_Quantum, ThemeStyle_SimpleRounding);
