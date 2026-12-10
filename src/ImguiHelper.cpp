@@ -134,7 +134,7 @@ bool ImguiPath(const std::string& name, const std::string& hint, Path& out_path,
     return modified;
 }
 
-bool ImguiFilePath(const std::string& name, const std::string& hint, Path* out_path, SysFileNavigationFlags flags, std::function<void(void)> on_complete)
+bool ImguiFilePath(const std::string& name, const std::string& hint, Path* out_path, SysFileNavigationFlags flags, std::function<void(void)> on_complete, ArrayView<std::string> filters)
 {
     VALIDATE_V(out_path, false);
     ImGuiStyle& style = ImGui::GetStyle();
@@ -151,7 +151,7 @@ bool ImguiFilePath(const std::string& name, const std::string& hint, Path* out_p
     {
         SysOpenSystemNavigation(out_path,
             out_path->empty() ? nullptr : out_path,
-            {},
+            filters,
             on_complete,
             flags);
     }

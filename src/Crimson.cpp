@@ -2,6 +2,11 @@
 #include "ImguiHelper.h"
 #include "imgui_internal.h"
 
+//========================
+//       WARNING
+//       AI SLOP
+//========================
+
 /*
  * crimson_cd32.h  --  Red Lion Crimson 3.x database file (.cd32)
  *                     read, edit, rename tags, write
@@ -1828,6 +1833,580 @@ CdTagsPrefixRenames(const CdTagIndex* ix, const std::string& oldBase, const std:
     return m;
 }
 
+/* ----------------------------------------------------------------------- */
+/*  Base tags (UDT instances)                                               */
+/* ----------------------------------------------------------------------- */
+/*
+   Logix UDT members appear in the device map as separate tags:
+       W6_PIT0170.Value, W6_PIT0170.Low_Alarm_SP, W6_PIT0170.HighHigh_Alarm_SP ...
+   A "base tag" is the part before the first '.' or '[' -- "W6_PIT0170" --
+   and groups all of them. Plain tags (W6_24VDC_POWER_FAIL) are a group of
+   one. Program-scoped names keep their scope: "Program:Main.Pump.Run" ->
+   base "Program:Main.Pump".
+   Renaming a base renames every member (CdTagsPrefixRenames) and, through
+   CdTagsRename, every reference to every member.
+*/
+struct CdTagGroup
+{
+    std::string      deviceName;         // "PLC1"
+    std::string      base;               // "W6_PIT0170"
+    std::vector<u64> tags;               // indices into CdTagIndex.tags
+    u64              refCount = 0;       // references to all members
+};
+
+/* "W6_PIT0170.Value" -> "W6_PIT0170", "Arr[3].X" -> "Arr",
+   "Program:Main.Pump.Run" -> "Program:Main.Pump".                         */
+inline std::string CdTagBaseName(const std::string& name)
+{
+    u64 start = 0;
+    if (name.compare(0, 8, "Program:") == 0)
+    {
+        u64 dot = name.find('.');
+        if (dot == std::string::npos)
+        {
+            return name;
+        }
+        start = dot + 1;                                    // skip "Program:Main."
+    }
+    u64 end = name.find_first_of(".[", start);
+    return end == std::string::npos ? name : name.substr(0, end);
+}
+
+/* Group ix->tags by device + base name, in order of first appearance. */
+inline bool CdTagGroupsBuild(const CdTagIndex* ix, std::vector<CdTagGroup>* out)
+{
+    VALIDATE_V(ix && out, false);
+    out->clear();
+    std::unordered_map<std::string, u64> byKey;            // "PLC1" + '\n' + base -> group
+    for (u64 i = 0; i < ix->tags.size(); ++i)
+    {
+        const CdTag& t    = ix->tags[i];
+        std::string  base = CdTagBaseName(t.name);
+        std::string  key  = t.deviceName + "\n" + base;
+        auto it = byKey.find(key);
+        u64  g;
+        if (it == byKey.end())
+        {
+            g = out->size();
+            byKey[key] = g;
+            CdTagGroup grp;
+            grp.deviceName = t.deviceName;
+            grp.base       = base;
+            out->push_back(grp);
+        }
+        else
+        {
+            g = it->second;
+        }
+        (*out)[g].tags.push_back(i);
+        auto refs = ix->refsByName.find(CdTagFullName(&t));
+        if (refs != ix->refsByName.end())
+        {
+            (*out)[g].refCount += refs->second.size();
+        }
+    }
+    return true;
+}
+
+/* True for a UDT instance (members like Base.Value), false for a plain tag. */
+inline bool CdTagGroupIsUdt(const CdTagIndex* ix, const CdTagGroup* g)
+{
+    VALIDATE_V(ix && g && !g->tags.empty(), false);
+    return g->tags.size() > 1 || ix->tags[g->tags[0]].name != g->base;
+}
+
+/* Rename map for "this group's base -> newBase" (all members, one device). */
+inline std::unordered_map<std::string, std::string>
+CdTagGroupRenames(const CdTagIndex* ix, const CdTagGroup* g, const std::string& newBase)
+{
+    std::unordered_map<std::string, std::string> m;
+    VALIDATE_V(ix && g, m);
+    for (u64 i : g->tags)
+    {
+        const CdTag& t = ix->tags[i];
+        m[CdTagFullName(&t)] = newBase + t.name.substr(g->base.size());
+    }
+    return m;
+}
+
+/* ----------------------------------------------------------------------- */
+/*  PLC tag file (Logix L5K / L5X export)                                   */
+/* ----------------------------------------------------------------------- */
+/*
+   The .cd32 only stores tags Crimson has MAPPED (the device tag map). The
+   full controller tag list lives in the Logix export Crimson imports from;
+   its path is stored in the device Config:
+       LoadFile = 1
+       Path     = "D:\PLC Programs\...\Well_6_20261019_TEST.L5K"
+   CdPlcTagsLoad() reads that file (L5K text or L5X XML) and returns every
+   controller-scoped and program-scoped tag ("Program:Main.Tag"). UDT
+   members are not listed separately -- one entry per base tag, matching
+   the base-tag rows (CdTagGroup).
+*/
+struct CdPlcTag
+{
+    std::string name;            // "W6_PIT0170" or "Program:MainProgram.Step"
+    std::string type;            // "AnalogIn", "DINT[10]", "BOOL"; alias target for aliases
+    std::string description;
+    bool        alias = false;   // "Name OF Target" / TagType="Alias"
+};
+
+inline std::string CdTrim(const std::string& s)
+{
+    u64 b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos)
+    {
+        return std::string();
+    }
+    u64 e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+inline bool CdPlcIsIdentChar(u8 c)
+{
+    return isalnum(c) || c == '_';
+}
+
+/* L5K string body starting after the opening quote: "$Q" quote, "$N" new
+   line, "$$" dollar, "$'" apostrophe, "$T" tab, "$R" return. Stops at the
+   closing quote; *end = index after it.                                  */
+inline std::string CdPlcL5KString(const std::string& s, u64 start, u64* end)
+{
+    std::string r;
+    u64 i = start;
+    while (i < s.size() && s[i] != '"')
+    {
+        if (s[i] == '$' && i + 1 < s.size())
+        {
+            i8 e = (i8)toupper((u8)s[i + 1]);
+            if      (e == 'Q' || e == '"')  { r.push_back('"');  }
+            else if (e == 'N' || e == 'L')  { r.push_back('\n'); }
+            else if (e == 'T')              { r.push_back('\t'); }
+            else if (e == 'R')              { r.push_back('\r'); }
+            else if (e == '$')              { r.push_back('$');  }
+            else if (e == '\'')             { r.push_back('\''); }
+            else                            { r.push_back(s[i + 1]); }
+            i += 2;
+            continue;
+        }
+        r.push_back(s[i]);
+        ++i;
+    }
+    if (end)
+    {
+        *end = i < s.size() ? i + 1 : i;
+    }
+    return r;
+}
+
+/* One TAG-section statement (without the ';') -> CdPlcTag. */
+inline bool CdPlcL5KParseDecl(const std::string& stmt, const std::string& program, CdPlcTag* out)
+{
+    std::string s = CdTrim(stmt);
+    u64 i = 0;
+    while (i < s.size() && CdPlcIsIdentChar((u8)s[i]))
+    {
+        ++i;
+    }
+    if (i == 0)
+    {
+        return false;                                       // not a declaration
+    }
+    CdPlcTag t;
+    std::string name = s.substr(0, i);
+    t.name = program.empty() ? name : "Program:" + program + "." + name;
+
+    std::string rest = CdTrim(s.substr(i));
+    if (rest.size() > 3 && (rest.compare(0, 2, "OF") == 0 || rest.compare(0, 2, "of") == 0) &&
+        (rest[2] == ' ' || rest[2] == '\t'))
+    {
+        t.alias = true;
+        std::string target = CdTrim(rest.substr(3));
+        u64 stop = target.find_first_of(" \t(");
+        t.type = stop == std::string::npos ? target : target.substr(0, stop);
+    }
+    else if (!rest.empty() && rest[0] == ':' && (rest.size() < 2 || rest[1] != '='))
+    {
+        std::string type = rest.substr(1);
+        u64 stop = std::string::npos;
+        for (u64 k = 0; k < type.size(); ++k)
+        {
+            if (type[k] == '(' || (type[k] == ':' && k + 1 < type.size() && type[k + 1] == '='))
+            {
+                stop = k;
+                break;
+            }
+        }
+        t.type = CdTrim(stop == std::string::npos ? type : type.substr(0, stop));
+    }
+    else
+    {
+        return false;
+    }
+
+    // Description := "..."   (inside the attribute list)
+    const std::string lower = GetLower(s);
+    u64 d = lower.find("description");
+    while (d != std::string::npos)
+    {
+        u64 k = d + 11;
+        while (k < s.size() && (s[k] == ' ' || s[k] == '\t' || s[k] == '\r' || s[k] == '\n')) { ++k; }
+        if (k + 1 < s.size() && s[k] == ':' && s[k + 1] == '=')
+        {
+            k += 2;
+            while (k < s.size() && (s[k] == ' ' || s[k] == '\t' || s[k] == '\r' || s[k] == '\n')) { ++k; }
+            if (k < s.size() && s[k] == '"')
+            {
+                t.description = CdPlcL5KString(s, k + 1, nullptr);
+                break;
+            }
+        }
+        d = lower.find("description", d + 11);
+    }
+    *out = t;
+    return true;
+}
+
+/* RSLogix/Studio 5000 .L5K text export. */
+inline bool CdPlcTagsParseL5K(const std::string& text, std::vector<CdPlcTag>* out)
+{
+    VALIDATE_V(out, false);
+    out->clear();
+
+    // 1) drop (* ... *) comments (outside strings), keep line breaks
+    std::string clean;
+    clean.reserve(text.size());
+    bool inStr = false;
+    for (u64 i = 0; i < text.size(); ++i)
+    {
+        i8 c = (i8)text[i];
+        if (inStr)
+        {
+            clean.push_back((char)c);
+            if (c == '$' && i + 1 < text.size())
+            {
+                clean.push_back(text[++i]);
+            }
+            else if (c == '"')
+            {
+                inStr = false;
+            }
+        }
+        else if (c == '"')
+        {
+            inStr = true;
+            clean.push_back((char)c);
+        }
+        else if (c == '(' && i + 1 < text.size() && text[i + 1] == '*')
+        {
+            u64 e = text.find("*)", i + 2);
+            e = e == std::string::npos ? text.size() : e + 2;
+            for (u64 k = i; k < e; ++k)
+            {
+                clean.push_back(text[k] == '\n' ? '\n' : ' ');
+            }
+            i = e - 1;
+        }
+        else
+        {
+            clean.push_back((char)c);
+        }
+    }
+
+    // 2) sections: PROGRAM/PHASE name ... END_PROGRAM/END_PHASE, TAG ... END_TAG
+    std::string program;
+    bool        inTag = false;
+    std::string stmt;
+    i32         depth = 0;
+    inStr = false;
+    u64 pos = 0;
+    while (pos < clean.size())
+    {
+        u64 eol = clean.find('\n', pos);
+        if (eol == std::string::npos)
+        {
+            eol = clean.size();
+        }
+        std::string line = clean.substr(pos, eol - pos);
+        pos = eol + 1;
+
+        if (CdTrim(stmt).empty() && !inStr)
+        {
+            std::string t = CdTrim(line);
+            u64 sp = t.find_first_of(" \t(");
+            std::string first = sp == std::string::npos ? t : t.substr(0, sp);
+            if (!inTag)
+            {
+                if (first == "PROGRAM" || first == "PHASE")
+                {
+                    std::string rest = CdTrim(sp == std::string::npos ? std::string() : t.substr(sp));
+                    u64 n = 0;
+                    while (n < rest.size() && CdPlcIsIdentChar((u8)rest[n])) { ++n; }
+                    program = rest.substr(0, n);
+                }
+                else if (first == "END_PROGRAM" || first == "END_PHASE")
+                {
+                    program.clear();
+                }
+                else if (first == "TAG" && CdTrim(t.substr(3)).empty())
+                {
+                    inTag = true;
+                    stmt.clear();
+                    depth = 0;
+                }
+                continue;
+            }
+            if (first == "END_TAG")
+            {
+                inTag = false;
+                stmt.clear();
+                continue;
+            }
+        }
+        if (!inTag)
+        {
+            continue;
+        }
+
+        // collect statements; ';' at depth 0 outside strings ends one
+        for (u64 i = 0; i < line.size(); ++i)
+        {
+            i8 c = (i8)line[i];
+            stmt.push_back((char)c);
+            if (inStr)
+            {
+                if (c == '$' && i + 1 < line.size())
+                {
+                    stmt.push_back(line[++i]);
+                }
+                else if (c == '"')
+                {
+                    inStr = false;
+                }
+                continue;
+            }
+            if (c == '"')                  { inStr = true; }
+            else if (c == '(' || c == '[') { ++depth; }
+            else if (c == ')' || c == ']') { depth = depth > 0 ? depth - 1 : 0; }
+            else if (c == ';' && depth == 0)
+            {
+                stmt.pop_back();
+                CdPlcTag tag;
+                if (CdPlcL5KParseDecl(stmt, program, &tag))
+                {
+                    out->push_back(tag);
+                }
+                stmt.clear();
+            }
+        }
+        stmt.push_back('\n');
+    }
+    return true;
+}
+
+inline std::string CdXmlUnescape(const std::string& s)
+{
+    std::string r;
+    for (u64 i = 0; i < s.size(); ++i)
+    {
+        if (s[i] == '&')
+        {
+            const char* ent[]  = { "&amp;", "&lt;", "&gt;", "&quot;", "&apos;" };
+            const i8    repl[] = { '&', '<', '>', '"', '\'' };
+            bool hit = false;
+            for (i32 k = 0; k < 5 && !hit; ++k)
+            {
+                u64 len = strlen(ent[k]);
+                if (s.compare(i, len, ent[k]) == 0)
+                {
+                    r.push_back((char)repl[k]);
+                    i += len - 1;
+                    hit = true;
+                }
+            }
+            if (hit)
+            {
+                continue;
+            }
+        }
+        r.push_back(s[i]);
+    }
+    return r;
+}
+
+/* attr="value" inside one XML start tag (text between '<' and '>'). */
+inline std::string CdXmlAttr(const std::string& tag, const std::string& attr)
+{
+    std::string key = " " + attr + "=\"";
+    u64 a = tag.find(key);
+    if (a == std::string::npos)
+    {
+        return std::string();
+    }
+    a += key.size();
+    u64 b = tag.find('"', a);
+    return CdXmlUnescape(tag.substr(a, b == std::string::npos ? std::string::npos : b - a));
+}
+
+/* End of an XML start tag beginning at `at` ('<'), quote aware. */
+inline u64 CdXmlTagEnd(const std::string& s, u64 at)
+{
+    bool inQ = false;
+    for (u64 i = at; i < s.size(); ++i)
+    {
+        if (s[i] == '"')
+        {
+            inQ = !inQ;
+        }
+        else if (s[i] == '>' && !inQ)
+        {
+            return i;
+        }
+    }
+    return std::string::npos;
+}
+
+/* Studio 5000 .L5X XML export: <Controller><Tags><Tag .../> and
+   <Program Name="X"><Tags><Tag .../>. AOI local tags (<LocalTag>) and
+   UDT members (<Member>) are not tags and are skipped.                    */
+inline bool CdPlcTagsParseL5X(const std::string& text, std::vector<CdPlcTag>* out)
+{
+    VALIDATE_V(out, false);
+    out->clear();
+    std::vector<std::string> programs;                      // scope stack
+    u64 pos = 0;
+    for (;;)
+    {
+        u64 pOpen  = text.find("<Program ", pos);
+        u64 pClose = text.find("</Program>", pos);
+        u64 pTag   = text.find("<Tag ", pos);
+        u64 next   = pOpen < pClose ? pOpen : pClose;
+        next       = pTag < next ? pTag : next;
+        if (next == std::string::npos)
+        {
+            break;
+        }
+        u64 end = CdXmlTagEnd(text, next);
+        if (end == std::string::npos)
+        {
+            break;
+        }
+        std::string head = text.substr(next, end - next);
+        bool selfClosing = end > 0 && text[end - 1] == '/';
+
+        if (next == pClose)
+        {
+            if (!programs.empty())
+            {
+                programs.pop_back();
+            }
+            pos = next + 10;
+            continue;
+        }
+        if (next == pOpen)
+        {
+            if (!selfClosing)
+            {
+                programs.push_back(CdXmlAttr(head, "Name"));
+            }
+            pos = end + 1;
+            continue;
+        }
+
+        // <Tag ...>
+        CdPlcTag t;
+        std::string name = CdXmlAttr(head, "Name");
+        t.name  = programs.empty() ? name : "Program:" + programs.back() + "." + name;
+        t.alias = CdXmlAttr(head, "TagType") == "Alias";
+        t.type  = t.alias ? CdXmlAttr(head, "AliasFor") : CdXmlAttr(head, "DataType");
+        std::string dims = CdXmlAttr(head, "Dimensions");
+        if (!t.alias && !dims.empty())
+        {
+            t.type += "[" + dims + "]";
+        }
+        pos = end + 1;
+        if (!selfClosing)
+        {
+            u64 close = text.find("</Tag>", pos);
+            u64 d     = text.find("<Description>", pos);
+            if (d != std::string::npos && (close == std::string::npos || d < close))
+            {
+                u64 de = text.find("</Description>", d);
+                std::string body = text.substr(d + 13, de == std::string::npos ? std::string::npos : de - d - 13);
+                u64 c0 = body.find("<![CDATA[");
+                if (c0 != std::string::npos)
+                {
+                    u64 c1 = body.find("]]>", c0);
+                    body = body.substr(c0 + 9, c1 == std::string::npos ? std::string::npos : c1 - c0 - 9);
+                }
+                else
+                {
+                    body = CdXmlUnescape(body);
+                }
+                t.description = CdTrim(body);
+            }
+            if (close != std::string::npos)
+            {
+                pos = close + 6;
+            }
+        }
+        if (!name.empty())
+        {
+            out->push_back(t);
+        }
+    }
+    return true;
+}
+
+/* Read an L5K or L5X file (detected by content). */
+inline bool CdPlcTagsLoad(const std::string& path, std::vector<CdPlcTag>* out)
+{
+    VALIDATE_V(out, false);
+    std::string text;
+    if (!FileRead(path.c_str(), text))
+    {
+        return false;
+    }
+    while (!text.empty() && text.back() == '\0')
+    {
+        text.pop_back();
+    }
+    if (text.size() >= 3 && (u8)text[0] == 0xEF && (u8)text[1] == 0xBB && (u8)text[2] == 0xBF)
+    {
+        text.erase(0, 3);                                   // UTF-8 BOM
+    }
+    u64 first = text.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos && text[first] == '<')
+    {
+        return CdPlcTagsParseL5X(text, out);
+    }
+    return CdPlcTagsParseL5K(text, out);
+}
+
+/* PLC tag file Crimson imported from (device Config "Path" with
+   LoadFile = 1). "" if none. *deviceName = the device it belongs to.      */
+inline std::string CdTagIndexPlcFilePath(const CdTagIndex* ix, std::string* deviceName)
+{
+    VALIDATE_V(ix, std::string());
+    for (const CdTag& t : ix->tags)
+    {
+        std::string path = CdNodeGetStr(t.config, "Path");
+        if (!path.empty() && CdNodeGetInt(t.config, "LoadFile") != 0)
+        {
+            if (deviceName)
+            {
+                *deviceName = t.deviceName;
+            }
+            return path;
+        }
+    }
+    if (deviceName)
+    {
+        *deviceName = ix->tags.empty() ? std::string() : ix->tags[0].deviceName;
+    }
+    return std::string();
+}
+
 
 //
 //
@@ -1938,13 +2517,34 @@ static bool AddRenameArg(const CdTagIndex* ix, const std::string& arg,
 //
 //
 
+/* One row of the tag table: a Crimson base tag, a PLC-file tag, or both. */
+struct CrimsonTagRow
+{
+    std::string deviceName;                      // "PLC1"
+    std::string base;                            // "W6_PIT0170"
+    std::string sortKey;                         // lower-case base, for the A-Z sort
+    i32         group = -1;                      // s_pc.groups index (-1: not in Crimson)
+    i32         plc   = -1;                      // s_pc.plc_tags index (-1: not in PLC file)
+};
+
 static struct ParsedCrimson {
-    CdNode* root;
-    AsyncData<CdTagIndex> tags;
-    std::vector<std::string> new_tags;
-    std::string tag_filter;
-    std::string tag_status;
-    std::vector<std::string> tag_errors;
+    CdNode*                    root = nullptr;   // owned; freed on reload / CrimsonDestroy
+    std::string                source_file;      // the .cd32 that was loaded
+    bool                       unsaved = false;  // renames applied since load / last save
+    AsyncData<CdTagIndex>      tags;
+    std::vector<CdTagGroup>    groups;           // base tags (UDT instances) in Crimson
+    std::vector<CdPlcTag>      plc_tags;         // every tag in the PLC tag file (L5K/L5X)
+    std::string                plc_device;       // device the PLC file belongs to ("PLC1")
+    Path                       plc_file;
+    std::string                plc_status;
+    std::vector<CrimsonTagRow> rows;             // groups + PLC-only tags
+    std::vector<std::string>   new_tags;         // one per row
+    std::vector<i32>           order;            // display order (row indices); clear() to re-sort
+    bool                       sort_by_name = false;
+    i32                        show = 0;         // CrimsonTagShow
+    std::string                tag_filter;
+    std::string                tag_status;
+    std::vector<std::string>   tag_errors;
 } s_pc;
 
 
@@ -1965,124 +2565,26 @@ void CrimsonInit(CrimsonData** data)
 {
     VALIDATE(data && !(*data));
     *data = new CrimsonData();
-
-    //const char* file = "C:/Users/CharlesHoman/Downloads/Well_6_20261028.cd32";
-#if 1
-
-    //CdNode* root = CdLoad(file);
-    //VALIDATE_M(root, LogLevel_Error, "CdLoad() failed");
-
-    //CdTagIndex ix;
-    //CdTagIndexBuild(root, &ix);
-    //
-    //CdRenameReport rep;
-    //std::unordered_map<std::string, std::string> renames;
-    ////AddRenameArg(root, &renames, &rep, true);
-    //CdTagsRename(root, renames, &rep, true);
-
-
-#else
-    std::string file_data;
-    FileRead(file, file_data);
-    std::string text;
-    CdDecompress((u8*)file_data.c_str(), file_data.size() - 1, &text);   // the "LZ" + FastLZ part
-
-    CdNode* root = CdTreeParse(text);            // root->name == "TreeFile"
-    CdNode* c3 = GetChild(root, "C3Data");
-    CdNode* system = GetChild(c3, "System");
-
-
-    //Comms
-    CdNode* comms = GetChild(system, "Comms");
-    CdNode* ports = GetChild(comms, "Ports"); //?
-
-    //Tags?
-    CdNode* tags1 = GetChild(system, "Tags");
-    CdNode* tags2 = GetChild(tags1, "Tags");
-
-    //Screens
-    CdNode* ui = GetChild(system, "UI");
-    CdNode* pages = GetChild(ui, "Pages");
-
-    for (i32 i = 0; i < pages->kids.size(); i++)
-    {
-        CdNode* list = GetChild(pages->kids[i], "List");
-        for (i32 j = 0; j < list->kids.size(); j++)
-        {
-            CdNode* prim = list->kids[i];
-            if (StringFindFirst(prim->name.c_str(), "Group"))
-            {
-                CdNode* l = prim->kids[0];
-                for (i32 k = 0; k < l->kids.size(); k++)
-                {
-                    CdNode* p = l->kids[k];
-                    if (StringCompare(StringCase_Sensitive, p->name.c_str(), "PrimBevel"))
-                    {
-                        //Face, Hilite, Shadow
-                        i32 test = 1;
-                    }
-                    else if (StringCompare(StringCase_Sensitive, p->name.c_str(), "PrimLegacyAlarmTicker"))
-                    {
-                        //Edge, NoAlarmLabel, Format, BlinkRate, AlarmTransition
-                        i32 test = 1;
-                    }
-                    else if (StringCompare(StringCase_Sensitive, p->name.c_str(), "PrimAnimImage"))
-                    {
-                        //Fill, Edge, ?Image01?
-                        i32 test = 1;
-                    }
-                    else if (StringCompare(StringCase_Sensitive, p->name.c_str(), "PrimTimeDate"))
-                    {
-                        //DataItem, Fill, Edge
-                        i32 test = 1;
-                    }
-                    else if (StringCompare(StringCase_Sensitive, p->name.c_str(), "PrimTextBox"))
-                    {
-                        //TextItem, Fill, Edge
-                        i32 test = 1;
-                    }
-                    else if (StringCompare(StringCase_Sensitive, p->name.c_str(), "PrimRubyDataBox"))
-                    {
-                        //DataItem, Fill, Edge
-                        i32 test = 1;
-                    }
-                    else if (StringCompare(StringCase_Sensitive, p->name.c_str(), "PrimRubyTextBox"))
-                    {
-                        //TextItem, Fill, Edge
-                        i32 test = 1;
-                    }
-                    else if (StringCompare(StringCase_Sensitive, p->name.c_str(), "PrimDataBox"))
-                    {
-                        //DataItem, Fill, Edge
-                        i32 test = 1;
-                    }
-                    else
-                    {
-                        LOG(LogLevel_Warning, "Missing check for primitive: %s", p->name.c_str());
-                        FAIL;
-                    }
-                }
-            }
-            else
-            {
-                //prim->
-            }
-            //CdNode* action = GetChild(, "Action");
-        }
-    }
-#endif
 }
+
+static void CrimsonLoadPlcFile(const std::string& path);
+static void CrimsonTagsRowsBuild();
 
 struct ParseCrimsonJob : Job
 {
     Path filepath;
+    Atomic<AsyncStatus>* load_status = nullptr;
     void RunJob() override
     {
         ZoneScopedN("ParseCrimsonJob");
+        if (load_status)
+            *load_status = AsyncStatus_Fetching;
         if (filepath.empty() || !fs::exists(filepath))
         {
             LOG(LogLevel_Error, "Failed to find file: %s", ToString(filepath).c_str());
-            FAIL;
+            //FAIL;
+            if (load_status)
+                *load_status = AsyncStatus_FetchedFailed;
             return;
         }
 
@@ -2093,17 +2595,37 @@ struct ParseCrimsonJob : Job
             LOG(LogLevel_Error, "CdLoad() failed");
             s_pc.tags.End(false);
             FAIL;
+            if (load_status)
+                *load_status = AsyncStatus_FetchedFailed;
             return;
         }
 
+        CdNodeDestroy(s_pc.root);                       // previous project, if any
+        s_pc.root        = root;                        // keep it: Apply/Save need the tree
+        s_pc.source_file = ToString(filepath);
+        s_pc.unsaved     = false;
         CdTagIndexBuild(root, &(s_pc.tags.data));
+        CdTagGroupsBuild(&s_pc.tags.data, &s_pc.groups);
+
+        // full PLC tag list from the L5K/L5X Crimson imported (path stored in the device Config)
+        std::string plcPath = CdTagIndexPlcFilePath(&s_pc.tags.data, &s_pc.plc_device);
+        s_pc.plc_file = Path(plcPath);
+        CrimsonLoadPlcFile(plcPath);
+
+        s_pc.new_tags.clear();
+        CrimsonTagsRowsBuild();
+        s_pc.tag_status.clear();
+        s_pc.tag_errors.clear();
         s_pc.tags.End(true);
+        if (load_status)
+            *load_status = AsyncStatus_FetchedSuccess;
     }
 };
 
 void CrimsonDestroy(CrimsonData** data)
 {
-    
+    CdNodeDestroy(s_pc.root);
+    s_pc.root = nullptr;
 }
 
 /* Split pasted text into lines (\r\n, \n or \r). Each line is trimmed of
@@ -2164,18 +2686,733 @@ enum TagRowState
 {
     TagRowState_Unchanged,
     TagRowState_Changed,
+    TagRowState_NotInPlc,     // changed, but the new name is not in the PLC tag file (warning)
     TagRowState_Invalid,      // bad characters
-    TagRowState_Duplicate,    // would collide with another tag
+    TagRowState_Duplicate,    // would collide with another base tag
 };
- 
-/* Multi-line paste waiting for the next frame (see header comment). */
+
+/* Is the tag used? */
+enum CrimsonTagUse
+{
+    CrimsonTagUse_Used,       // in Crimson and referenced by screens/tags/...
+    CrimsonTagUse_Unused,     // in Crimson's tag map, nothing references it
+    CrimsonTagUse_PlcOnly,    // only in the PLC tag file -- nothing to rename
+};
+
+/* "Show" filter */
+enum CrimsonTagShow
+{
+    CrimsonTagShow_All,
+    CrimsonTagShow_InCrimson,
+    CrimsonTagShow_Used,
+    CrimsonTagShow_Unused,
+    CrimsonTagShow_PlcOnly,
+};
+
+/* Multi-line paste waiting for the next frame: when a box loses focus,
+   ImGui re-applies its last edit buffer on the next frame, which would
+   overwrite values written in the same frame.                            */
 struct TagPastePending
 {
     bool                     active = false;
-    std::vector<i32>         rows;     // tag indices, in visible order
+    std::vector<i32>         rows;     // row indices, in visible order
     std::vector<std::string> lines;
 };
 static TagPastePending s_tagPaste;
+
+static const ImU32 s_tagUseColor[] =
+{
+    IM_COL32( 90, 200, 110, 255),      // Used
+    IM_COL32(230, 180,  60, 255),      // Unused
+    IM_COL32(140, 140, 140, 255),      // PLC only
+};
+static const char* s_tagUseName[] = { "Used", "Unused", "PLC only" };
+#define CRIMSON_TAG_MISSING_COLOR IM_COL32(235, 90, 90, 255)
+
+static CrimsonTagUse CrimsonTagRowUse(const CrimsonTagRow& r)
+{
+    if (r.group < 0)
+    {
+        return CrimsonTagUse_PlcOnly;
+    }
+    return s_pc.groups[r.group].refCount ? CrimsonTagUse_Used : CrimsonTagUse_Unused;
+}
+
+static std::string CrimsonTagRowKey(const std::string& device, const std::string& base)
+{
+    return GetLower(device + "\n" + base);                   // Logix names are case-insensitive
+}
+
+/* Data type to show: PLC file if loaded, else Crimson's TagType code. */
+static std::string CrimsonTagRowType(const CrimsonTagRow& r)
+{
+    if (r.plc >= 0)
+    {
+        const CdPlcTag& p = s_pc.plc_tags[r.plc];
+        return p.alias ? "alias of " + p.type : p.type;
+    }
+    const CdTagGroup& g = s_pc.groups[r.group];
+    if (CdTagGroupIsUdt(&s_pc.tags.data, &g))
+    {
+        return "UDT";
+    }
+    switch (s_pc.tags.data.tags[g.tags[0]].type)
+    {
+        case CdTagType_Bool: return "BOOL";
+        case CdTagType_Int:  return "INT";
+        case CdTagType_DInt: return "DINT";
+        case CdTagType_Real: return "REAL";
+        default:             return "type " + std::to_string(s_pc.tags.data.tags[g.tags[0]].type);
+    }
+}
+
+/* Rebuild s_pc.rows = Crimson base tags + PLC-file tags not in Crimson.
+   Typed new names are kept (by name), the display order is re-sorted.    */
+static void CrimsonTagsRowsBuild()
+{
+    std::unordered_map<std::string, std::string> keep;
+    for (u64 r = 0; r < s_pc.rows.size() && r < s_pc.new_tags.size(); ++r)
+    {
+        if (!s_pc.new_tags[r].empty())
+        {
+            keep[CrimsonTagRowKey(s_pc.rows[r].deviceName, s_pc.rows[r].base)] = s_pc.new_tags[r];
+        }
+    }
+
+    std::vector<CrimsonTagRow>&          rows = s_pc.rows;
+    std::unordered_map<std::string, i32> byKey;
+    rows.clear();
+    for (u64 g = 0; g < s_pc.groups.size(); ++g)
+    {
+        CrimsonTagRow r;
+        r.deviceName = s_pc.groups[g].deviceName;
+        r.base       = s_pc.groups[g].base;
+        r.group      = (i32)g;
+        r.sortKey    = GetLower(r.base);
+        byKey[CrimsonTagRowKey(r.deviceName, r.base)] = (i32)rows.size();
+        rows.push_back(r);
+    }
+    for (u64 p = 0; p < s_pc.plc_tags.size(); ++p)
+    {
+        std::string key = CrimsonTagRowKey(s_pc.plc_device, s_pc.plc_tags[p].name);
+        auto it = byKey.find(key);
+        if (it != byKey.end())
+        {
+            rows[it->second].plc = (i32)p;
+            continue;
+        }
+        CrimsonTagRow r;
+        r.deviceName = s_pc.plc_device;
+        r.base       = s_pc.plc_tags[p].name;
+        r.plc        = (i32)p;
+        r.sortKey    = GetLower(r.base);
+        byKey[key]   = (i32)rows.size();
+        rows.push_back(r);
+    }
+
+    s_pc.new_tags.assign(rows.size(), std::string());
+    for (u64 r = 0; r < rows.size(); ++r)
+    {
+        auto it = keep.find(CrimsonTagRowKey(rows[r].deviceName, rows[r].base));
+        if (it != keep.end())
+        {
+            s_pc.new_tags[r] = it->second;
+        }
+    }
+    s_pc.order.clear();
+}
+
+/* Load the PLC tag file (L5K/L5X) into s_pc.plc_tags. Rows are rebuilt
+   by the caller.                                                          */
+static void CrimsonLoadPlcFile(const std::string& path)
+{
+    s_pc.plc_tags.clear();
+    if (path.empty())
+    {
+        s_pc.plc_status = "No PLC tag file -- only tags in the Crimson project are listed.";
+        return;
+    }
+    if (!FileExists(path.c_str()))
+    {
+        s_pc.plc_status = "PLC tag file not found: " + path;
+        return;
+    }
+    std::vector<CdPlcTag> tags;
+    if (!CdPlcTagsLoad(path, &tags))
+    {
+        s_pc.plc_status = "Could not read PLC tag file: " + path;
+        return;
+    }
+    s_pc.plc_tags.swap(tags);
+    s_pc.plc_file   = Path(path);
+    s_pc.plc_status = std::to_string(s_pc.plc_tags.size()) + " tags in the PLC tag file.";
+}
+
+/* Is newBase usable as a base tag name for this row? */
+static bool TagBaseNameIsValid(const CrimsonTagRow& r, const std::string& newBase)
+{
+    if (!CdTagNameIsValid(newBase) || newBase.find_first_of("[],") != std::string::npos)
+    {
+        return false;
+    }
+    bool scoped = r.base.compare(0, 8, "Program:") == 0;     // "Program:Main.Pump"
+    u64  dots   = 0;
+    for (i8 c : newBase)
+    {
+        dots += c == '.';
+    }
+    return scoped ? (newBase.compare(0, 8, "Program:") == 0 && dots == 1) : dots == 0;
+}
+
+/* Rebuild s_pc.order: file order, or sorted A-Z by tag name (natural
+   order, case-insensitive like Logix: MIDNIGHT < W6_FIT0101 < W6_FIT0130,
+   W6_FIT2 < W6_FIT10). With more than one device, grouped by device first.
+   Sorts row INDICES, not the rows: QuickSort swaps raw bytes, which is not
+   safe for structs holding std::string, and new_tags[] stays matched to
+   rows[] by index.
+   Comparator convention (same as the Modicon sort): positive = a first.  */
+static void CrimsonTagsSortOrder()
+{
+    ZoneScopedN("Sort tags");
+    std::vector<i32>& order = s_pc.order;
+    order.resize(s_pc.rows.size());
+    for (u64 i = 0; i < order.size(); ++i)
+    {
+        order[i] = (i32)i;
+    }
+    if (!s_pc.sort_by_name || order.size() < 2)
+    {
+        return;
+    }
+
+    auto func = [](const void* _a, const void* _b) {
+        const CrimsonTagRow* a = &s_pc.rows[*(const i32*)_a];
+        const CrimsonTagRow* b = &s_pc.rows[*(const i32*)_b];
+
+        //sort by device (PLC1, PLC2, ...)
+        if (a->deviceName != b->deviceName)
+            return -StringNaturalCompare(a->deviceName.c_str(), b->deviceName.c_str());
+
+        //sort by tagname, A-Z (lower-case keys: Logix names are case-insensitive)
+        const i32 c = StringNaturalCompare(a->sortKey.c_str(), b->sortKey.c_str());
+        if (c != 0)
+            return -c;
+
+        //same name in different case: keep it stable
+        return -StringNaturalCompare(a->base.c_str(), b->base.c_str());
+        };
+    QuickSort((u8*)order.data(), (i32)order.size(), sizeof(order[0]), func);
+}
+
+/* "C:/path/Well_6.cd32" -> "C:/path/Well_6_modified.cd32". Works whether
+   PathGetExtension() returns "cd32" or ".cd32".                          */
+static std::string CrimsonModifiedPath(const std::string& path)
+{
+    std::string ext  = PathGetExtension(path);
+    std::string base = ext.empty() ? path : PathRemoveExtension(path);
+    StringRemoveTrailing(base, '.');
+    if (!ext.empty() && ext[0] != '.')
+    {
+        ext = "." + ext;
+    }
+    return base + "_modified" + ext;
+}
+
+/* Coloured dot + word for the Status column. */
+static void CrimsonTagStatusCell(const CrimsonTagRow& r)
+{
+    CrimsonTagUse use   = CrimsonTagRowUse(r);
+    ImU32         color = s_tagUseColor[use];
+    const float   h     = ImGui::GetFrameHeight();
+    const float   rad   = 4.0f;
+    ImVec2        p     = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + rad + 1.0f, p.y + h * 0.5f), rad, color);
+    ImGui::Dummy(ImVec2(rad * 2.0f + 4.0f, h));
+    ImGui::SameLine();
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%s", s_tagUseName[use]);
+
+    // in Crimson but not in the loaded PLC tag file -> comms will fail
+    if (r.group >= 0 && r.plc < 0 && !s_pc.plc_tags.empty())
+    {
+        ImGui::SameLine();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(CRIMSON_TAG_MISSING_COLOR), "not in PLC");
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("This tag is in the Crimson project but not in the PLC tag file.\n"
+                              "It was renamed or deleted in the PLC, or the file is out of date.");
+        }
+    }
+}
+
+/* Contents of the "Crimson Tags" child window. Safe to return early:
+   the caller always calls EndChild().                                      */
+static void CrimsonTagsPanel()
+{
+    CdTagIndex&                 ix      = s_pc.tags.data;
+    std::vector<CdTagGroup>&    groups  = s_pc.groups;
+    std::vector<CrimsonTagRow>& rows    = s_pc.rows;
+    std::vector<std::string>&   newTags = s_pc.new_tags;    // one per row
+    if (newTags.size() != rows.size())
+    {
+        newTags.resize(rows.size());
+    }
+    if (s_pc.order.size() != rows.size())
+    {
+        CrimsonTagsSortOrder();                             // after load / rename / toggle
+    }
+
+    // ---- PLC tag file --------------------------------------------------------
+    {
+        std::function<void(void)> func = [&]() {
+            CrimsonLoadPlcFile(ToString(s_pc.plc_file));
+            CrimsonTagsRowsBuild();
+            };
+        std::string filters[] = { "L5K", "L5X" };
+        ImguiFilePath("PLC tag file (.L5K / .L5X)", "Logix export with all controller tags",
+                      &s_pc.plc_file, SysFileNavigationFlags_OnlyFiles, func, CreateArrayView(filters));
+        ImGui::TextDisabled("%s", s_pc.plc_status.c_str());
+    }
+
+    // ---- per-row state: changed / not in PLC / invalid / duplicate -----------
+    std::unordered_map<std::string, bool> inPlc;            // device + name, lower case
+    for (const CdPlcTag& p : s_pc.plc_tags)
+    {
+        inPlc[CrimsonTagRowKey(s_pc.plc_device, p.name)] = true;
+    }
+    std::vector<TagRowState>             state(rows.size(), TagRowState_Unchanged);
+    std::vector<std::string>             finalBase(rows.size());
+    std::unordered_map<std::string, i32> finalCount;        // device + base -> count (Crimson rows)
+    for (u64 r = 0; r < rows.size(); ++r)
+    {
+        if (rows[r].group < 0)
+        {
+            continue;                                       // PLC-only: nothing to rename
+        }
+        const std::string& nn      = newTags[r];
+        bool               changed = !nn.empty() && nn != rows[r].base;
+        finalBase[r] = CrimsonTagRowKey(rows[r].deviceName, changed ? nn : rows[r].base);
+        finalCount[finalBase[r]]++;
+        if (changed)
+        {
+            if (!TagBaseNameIsValid(rows[r], nn))
+            {
+                state[r] = TagRowState_Invalid;
+            }
+            else if (!s_pc.plc_tags.empty() && !inPlc.count(CrimsonTagRowKey(rows[r].deviceName, nn)))
+            {
+                state[r] = TagRowState_NotInPlc;
+            }
+            else
+            {
+                state[r] = TagRowState_Changed;
+            }
+        }
+    }
+    i32 changedCount = 0;
+    i32 problemCount = 0;
+    i32 warnCount    = 0;
+    i32 useCount[3]  = {};
+    for (u64 r = 0; r < rows.size(); ++r)
+    {
+        useCount[CrimsonTagRowUse(rows[r])]++;
+        if (rows[r].group < 0)
+        {
+            continue;
+        }
+        if (finalCount[finalBase[r]] > 1 && state[r] != TagRowState_Invalid)
+        {
+            state[r] = TagRowState_Duplicate;
+        }
+        changedCount += state[r] != TagRowState_Unchanged;
+        problemCount += state[r] == TagRowState_Invalid || state[r] == TagRowState_Duplicate;
+        warnCount    += state[r] == TagRowState_NotInPlc;
+    }
+
+    // ---- rows visible after Show + filter (paste follows this order) ---------
+    // text filter matches the name, the new name, any member or the description
+    std::vector<i32> visible;                               // row indices
+    std::vector<i32> editable;                              // visible rows that are in Crimson
+    visible.reserve(rows.size());
+    const std::string& f = s_pc.tag_filter;
+    for (i32 r : s_pc.order)
+    {
+        CrimsonTagUse use = CrimsonTagRowUse(rows[r]);
+        bool shown = s_pc.show == CrimsonTagShow_All ||
+                     (s_pc.show == CrimsonTagShow_InCrimson && use != CrimsonTagUse_PlcOnly) ||
+                     (s_pc.show == CrimsonTagShow_Used      && use == CrimsonTagUse_Used) ||
+                     (s_pc.show == CrimsonTagShow_Unused    && use == CrimsonTagUse_Unused) ||
+                     (s_pc.show == CrimsonTagShow_PlcOnly   && use == CrimsonTagUse_PlcOnly);
+        if (!shown)
+        {
+            continue;
+        }
+        bool hit = f.empty() ||
+                   ImStristr(rows[r].base.c_str(), nullptr, f.c_str(), nullptr) ||
+                   ImStristr(newTags[r].c_str(), nullptr, f.c_str(), nullptr);
+        if (!hit && rows[r].plc >= 0)
+        {
+            const std::string& d = s_pc.plc_tags[rows[r].plc].description;
+            hit = ImStristr(d.c_str(), nullptr, f.c_str(), nullptr) != nullptr;
+        }
+        if (!hit && rows[r].group >= 0)
+        {
+            const CdTagGroup& g = groups[rows[r].group];
+            for (u64 k = 0; !hit && k < g.tags.size(); ++k)
+            {
+                hit = ImStristr(ix.tags[g.tags[k]].name.c_str(), nullptr, f.c_str(), nullptr) != nullptr;
+            }
+        }
+        if (hit)
+        {
+            visible.push_back(r);
+            if (rows[r].group >= 0)
+            {
+                editable.push_back(r);
+            }
+        }
+    }
+
+    // ---- toolbar ---------------------------------------------------------
+    const char* showNames[] = { "All tags", "In Crimson", "Used", "Unused", "PLC only" };
+    ImGui::SetNextItemWidth(120.0f);
+    if (ImGui::BeginCombo("##show", showNames[s_pc.show]))
+    {
+        for (i32 k = 0; k < 5; ++k)
+        {
+            if (ImGui::Selectable(showNames[k], s_pc.show == k))
+            {
+                s_pc.show = k;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SetItemTooltip("Used: in Crimson and referenced (%d)\nUnused: in Crimson, nothing references it (%d)\n"
+                          "PLC only: in the PLC tag file, not in Crimson (%d)",
+                          useCount[CrimsonTagUse_Used], useCount[CrimsonTagUse_Unused], useCount[CrimsonTagUse_PlcOnly]);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(220.0f);
+    ImguiInputTextDynamicSize("##filter", "Filter tags...", s_pc.tag_filter, 0);
+    ImGui::SameLine();
+    if (ImGui::Button("Copy current names"))
+    {
+        std::string clip;                                   // editable rows, one per line
+        for (i32 r : editable)
+        {
+            clip += rows[r].base + "\n";
+        }
+        ImGui::SetClipboardText(clip.c_str());
+        s_pc.tag_status = "Copied " + std::to_string(editable.size()) + " tag names to the clipboard.";
+    }
+    ImGui::SetItemTooltip("Copy the visible Crimson tag names (one per line) to edit in Excel or a text editor,\n"
+                          "then paste the edited list back into the first box. PLC-only rows are skipped.");
+    ImGui::SameLine();
+    if (ImGui::Button("Fill with current"))
+    {
+        for (i32 r : editable)
+        {
+            newTags[r] = rows[r].base;
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear"))
+    {
+        for (i32 r : editable)
+        {
+            newTags[r].clear();
+        }
+        s_pc.tag_errors.clear();
+        s_pc.tag_status.clear();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(s_pc.sort_by_name ? "Sort: Name" : "Sort: File order"))
+    {
+        s_pc.sort_by_name = !s_pc.sort_by_name;
+        s_pc.order.clear();                                 // re-sorted on the next frame
+    }
+    ImGui::SetItemTooltip("Toggle between file order and sorted A-Z by tag name.\n"
+                          "Pasting follows the order shown.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(changedCount == 0 || problemCount > 0 || !s_pc.root);
+    bool apply = ImGui::Button("Apply rename");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    const std::string savePath = CrimsonModifiedPath(s_pc.source_file);
+    ImGui::BeginDisabled(!s_pc.unsaved || !s_pc.root || s_pc.source_file.empty());
+    if (ImGui::Button("Save modified file"))
+    {
+        if (CdSave(s_pc.root, savePath))
+        {
+            s_pc.unsaved    = false;
+            s_pc.tag_status = "Saved " + savePath;
+            s_pc.tag_errors.clear();
+        }
+        else
+        {
+            s_pc.tag_status = "Could not save " + savePath;
+        }
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    {
+        if (s_pc.unsaved)
+        {
+            ImGui::SetTooltip("Write the renamed project to\n%s\n(the original file is not changed)", savePath.c_str());
+        }
+        else
+        {
+            ImGui::SetTooltip("Apply a rename first. Saves to\n%s", savePath.c_str());
+        }
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%d changed | %d used, %d unused, %d PLC only",
+                        changedCount, useCount[CrimsonTagUse_Used], useCount[CrimsonTagUse_Unused],
+                        useCount[CrimsonTagUse_PlcOnly]);
+    if (problemCount)
+    {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%d problem(s)", problemCount);
+    }
+    if (warnCount)
+    {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.9f, 0.7f, 0.25f, 1.0f), "%d new name(s) not in PLC file", warnCount);
+    }
+
+    if (apply)
+    {
+        // every member of every changed base -> one rename pass
+        std::unordered_map<std::string, std::string> renames;
+        i32 baseCount = 0;
+        for (u64 r = 0; r < rows.size(); ++r)
+        {
+            if (state[r] == TagRowState_Changed || state[r] == TagRowState_NotInPlc)
+            {
+                std::unordered_map<std::string, std::string> m =
+                    CdTagGroupRenames(&ix, &groups[rows[r].group], newTags[r]);
+                renames.insert(m.begin(), m.end());
+                ++baseCount;
+            }
+        }
+        CdRenameReport rep;
+        if (CdTagsRename(s_pc.root, renames, &rep))
+        {
+            s_pc.tag_status = "Renamed " + std::to_string(baseCount) + " base tags (" +
+                              std::to_string(rep.tagsRenamed) + " tags) and " +
+                              std::to_string(rep.refsUpdated) + " references in " +
+                              std::to_string(rep.sourcesChanged) + " expressions. Click \"Save modified file\" to write it.";
+            s_pc.tag_errors.clear();
+            s_pc.unsaved = true;                            // enables "Save modified file"
+            CdTagIndexBuild(s_pc.root, &s_pc.tags.data);    // names changed -> rebuild
+            CdTagGroupsBuild(&s_pc.tags.data, &s_pc.groups);
+            newTags.assign(rows.size(), std::string());      // applied: don't carry them over
+            CrimsonTagsRowsBuild();
+            return;                                         // rows[] was rebuilt
+        }
+        s_pc.tag_status = "Nothing renamed:";
+        s_pc.tag_errors = rep.errors;
+    }
+
+    if (!s_pc.tag_status.empty())
+    {
+        ImGui::TextWrapped("%s", s_pc.tag_status.c_str());
+    }
+    for (const std::string& e : s_pc.tag_errors)
+    {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "  %s", e.c_str());
+    }
+
+    // ---- table -------------------------------------------------------------
+    const ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                       ImGuiTableFlags_BordersOuter | ImGuiTableFlags_ScrollY |
+                                       ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp;
+    if (!ImGui::BeginTable("##crimson_tags", 7, tableFlags, ImVec2(0.0f, -FLT_MIN)))
+    {
+        return;
+    }
+    ImGui::TableSetupScrollFreeze(0, 1);                    // header stays visible
+    ImGui::TableSetupColumn("#",           ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableSetupColumn("Status",      ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableSetupColumn("Current tag", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("New tag",     ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("Type",        ImGuiTableColumnFlags_WidthStretch, 0.45f);
+    ImGui::TableSetupColumn("Members",     ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableSetupColumn("Refs",        ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableHeadersRow();
+
+    i32 pasteAt = -1;                                       // editable[] position pasted into
+    i32 editPos = -1;                                       // running editable[] position
+
+    ImGuiListClipper clipper;
+    clipper.Begin((i32)visible.size());
+    while (clipper.Step())
+    {
+        // editable[] position of the first drawn row
+        editPos = -1;
+        for (i32 k = 0; k < clipper.DisplayStart; ++k)
+        {
+            editPos += rows[visible[k]].group >= 0;
+        }
+        for (i32 vis = clipper.DisplayStart; vis < clipper.DisplayEnd; ++vis)
+        {
+            const i32            r   = visible[vis];
+            const CrimsonTagRow& row = rows[r];
+            const bool           inCrimson = row.group >= 0;
+            editPos += inCrimson;
+            ImGui::TableNextRow();
+            ImGui::PushID(r);
+
+            switch (state[r])
+            {
+                case TagRowState_Changed:
+                {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(40, 110, 60, 90));
+                } break;
+                case TagRowState_NotInPlc:
+                {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(150, 110, 30, 100));
+                } break;
+                case TagRowState_Invalid:
+                case TagRowState_Duplicate:
+                {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(150, 40, 40, 110));
+                } break;
+                default: break;
+            }
+
+            ImGui::TableSetColumnIndex(0);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%d", r + 1);
+
+            ImGui::TableSetColumnIndex(1);
+            CrimsonTagStatusCell(row);
+
+            ImGui::TableSetColumnIndex(2);
+            ImGui::AlignTextToFramePadding();
+            if (inCrimson)
+            {
+                ImGui::TextUnformatted(row.base.c_str());
+            }
+            else
+            {
+                ImGui::TextDisabled("%s", row.base.c_str());
+            }
+            if (row.plc >= 0 && !s_pc.plc_tags[row.plc].description.empty() && ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("%s", s_pc.plc_tags[row.plc].description.c_str());
+            }
+
+            ImGui::TableSetColumnIndex(3);
+            if (inCrimson)
+            {
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                ImguiInputTextDynamicSize("##new", row.base.c_str(), newTags[r], 0);
+                if (ImGui::IsItemActive() && ImguiPasteShortcutPressed())
+                {
+                    const char* clip = ImGui::GetClipboardText();
+                    if (clip && (strchr(clip, '\n') || strchr(clip, '\r')))
+                    {
+                        pasteAt = editPos;                  // handled after the loop
+                    }
+                }
+                if (state[r] == TagRowState_Invalid && ImGui::IsItemHovered())
+                {
+                    ImGui::SetTooltip("Base tag name only: letters, digits, _ and : (no '.', '[', ']' or ',').");
+                }
+                else if (state[r] == TagRowState_Duplicate && ImGui::IsItemHovered())
+                {
+                    ImGui::SetTooltip("Another base tag already has (or will get) this name.");
+                }
+                else if (state[r] == TagRowState_NotInPlc && ImGui::IsItemHovered())
+                {
+                    ImGui::SetTooltip("This name is not in the PLC tag file. The rename is allowed,\n"
+                                      "but Crimson will not find the tag unless the PLC has it.");
+                }
+            }
+            else
+            {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("not in Crimson");
+            }
+
+            ImGui::TableSetColumnIndex(4);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", CrimsonTagRowType(row).c_str());
+
+            ImGui::TableSetColumnIndex(5);
+            ImGui::AlignTextToFramePadding();
+            if (!inCrimson || !CdTagGroupIsUdt(&ix, &groups[row.group]))
+            {
+                ImGui::TextDisabled("-");                   // plain tag / not mapped
+            }
+            else
+            {
+                const CdTagGroup& grp = groups[row.group];
+                ImGui::TextDisabled("%d", (i32)grp.tags.size());
+                if (ImGui::IsItemHovered() && ImGui::BeginTooltip())
+                {
+                    bool renamed = state[r] == TagRowState_Changed || state[r] == TagRowState_NotInPlc;
+                    const std::string& nb = renamed ? newTags[r] : grp.base;
+                    for (u64 k : grp.tags)
+                    {
+                        const std::string& name = ix.tags[k].name;
+                        ImGui::Text("%s", (nb + name.substr(grp.base.size())).c_str());
+                    }
+                    ImGui::EndTooltip();
+                }
+            }
+
+            ImGui::TableSetColumnIndex(6);
+            ImGui::AlignTextToFramePadding();
+            if (inCrimson)
+            {
+                ImGui::TextDisabled("%d", (i32)groups[row.group].refCount);
+            }
+            else
+            {
+                ImGui::TextDisabled("-");
+            }
+
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndTable();
+
+    // ---- multi-line paste, frame 2: write the lines -------------------------
+    // (after this frame's widgets ran ImGui's deactivation re-apply)
+    if (s_tagPaste.active)
+    {
+        for (u64 k = 0; k < s_tagPaste.rows.size(); ++k)
+        {
+            if (s_tagPaste.rows[k] < (i32)newTags.size())
+            {
+                newTags[s_tagPaste.rows[k]] = s_tagPaste.lines[k];
+            }
+        }
+        s_tagPaste = TagPastePending();
+    }
+
+    // ---- multi-line paste, frame 1: split, pick target rows, drop focus ------
+    // lines go to the next VISIBLE rows that are in Crimson (PLC-only skipped)
+    if (pasteAt >= 0)
+    {
+        std::vector<std::string> lines = TagPasteSplitLines(ImGui::GetClipboardText());
+        s_tagPaste        = TagPastePending();
+        s_tagPaste.active = true;
+        u64 n = 0;
+        for (; n < lines.size() && pasteAt + (i32)n < (i32)editable.size(); ++n)
+        {
+            s_tagPaste.rows.push_back(editable[pasteAt + n]);
+            s_tagPaste.lines.push_back(lines[n]);
+        }
+        ImGui::ClearActiveID();                             // stop editing the pasted-into box
+        s_pc.tag_status = "Pasted " + std::to_string(n) + " line(s) starting at " +
+                          rows[editable[pasteAt]].base + ".";
+        if (n < lines.size())
+        {
+            s_pc.tag_status += " " + std::to_string(lines.size() - n) + " line(s) did not fit (past the last row).";
+        }
+    }
+}
 
 void CrimsonImGui(CrimsonData& data)
 {
@@ -2189,6 +3426,7 @@ void CrimsonImGui(CrimsonData& data)
         ImGuiWindowFlags_NoMove;
 
     const bool file_exists = !data.file.empty() && FileExists(ToString(data.file).c_str());
+    static Atomic<AsyncStatus> crimson_file_load_status = AsyncStatus_Empty;
 
 #define FILE_TITLE "Crimson Project File"
     if (ImGui::BeginChild(FILE_TITLE, { 0, 90 }, true, section_flags))
@@ -2200,261 +3438,39 @@ void CrimsonImGui(CrimsonData& data)
         std::function<void(void)> func = [&]() {
             ParseCrimsonJob* job = new ParseCrimsonJob();
             job->filepath = data.file;
+            job->load_status = &crimson_file_load_status;
             Threading::GetInstance().SubmitJob(job);
             };
-        ImguiFilePath("Crimson .cd32 File", "Please select the Crimson project", &data.file, SysFileNavigationFlags_OnlyFiles, func);
+
+        std::string filters[] = { "cd32" };
+        ImguiFilePath("Crimson .cd32 File", "Please select the Crimson project", &data.file, SysFileNavigationFlags_OnlyFiles, func, CreateArrayView(filters));
     }
     ImGui::EndChild();
 
-    if (FlagIntersects(s_pc.tags.state, AsyncStatus_Completed))
+    //if (FlagIntersects(s_pc.tags.state, AsyncStatus_Completed))
     {
-
 #define TAGADD_TITLE "Crimson Tags"
         if (ImGui::BeginChild(TAGADD_TITLE, { 0, 0 }, true, section_flags))
         {
             ZoneScopedN(TAGADD_TITLE);
             ImguiTextCentered(TAGADD_TITLE);
             ImGui::NewLine();
-
-            std::vector<CdTag>& tags = s_pc.tags.data.tags;
-            std::vector<std::string>& newTags = s_pc.new_tags;
-            if (newTags.size() != tags.size())
-                newTags.resize(tags.size());
-
-            // ---- per-row state: changed / invalid / duplicate ------------------------
-            std::vector<TagRowState>           state(tags.size(), TagRowState_Unchanged);
-            std::unordered_map<std::string, i32> finalCount;               // final full name -> count
-            std::vector<std::string>           finalName(tags.size());
-            for (u64 i = 0; i < tags.size(); ++i)
+            
+            switch (crimson_file_load_status)
             {
-                const std::string& nn = newTags[i];
-                bool changed = !nn.empty() && nn != tags[i].name;
-                finalName[i] = tags[i].deviceName + "." + (changed ? nn : tags[i].name);
-                finalCount[finalName[i]]++;
-                if (changed)
-                {
-                    state[i] = CdTagNameIsValid(nn) ? TagRowState_Changed : TagRowState_Invalid;
-                }
-            }
-            i32 changedCount = 0;
-            i32 problemCount = 0;
-            for (u64 i = 0; i < tags.size(); ++i)
-            {
-                if (finalCount[finalName[i]] > 1 && state[i] != TagRowState_Invalid)
-                {
-                    state[i] = TagRowState_Duplicate;
-                }
-                changedCount += state[i] != TagRowState_Unchanged;
-                problemCount += state[i] == TagRowState_Invalid || state[i] == TagRowState_Duplicate;
-            }
+            case AsyncStatus_Empty:         break;
+            case AsyncStatus_Fetching: 
+                ImGui::ProgressBar(-1.0f * (float)ImGui::GetTime(), ImVec2(-FLT_MIN, 50), "Loading Crimson File");
+                break;
 
-            // ---- rows visible after the filter (paste follows this order) ------------
-            std::vector<i32> visible;
-            visible.reserve(tags.size());
-            for (u64 i = 0; i < tags.size(); ++i)
-            {
-                const std::string& f = s_pc.tag_filter;
-                if (f.empty() ||
-                    ImStristr(tags[i].name.c_str(), nullptr, f.c_str(), nullptr) ||
-                    ImStristr(newTags[i].c_str(), nullptr, f.c_str(), nullptr))
-                {
-                    visible.push_back((i32)i);
-                }
-            }
-
-            // ---- toolbar ---------------------------------------------------------
-            ImGui::SetNextItemWidth(220.0f);
-            ImguiInputTextDynamicSize("##filter", "Filter tags...", s_pc.tag_filter, 0);
-            ImGui::SameLine();
-            if (ImGui::Button("Copy current names"))
-            {
-                std::string clip;                                   // visible rows, one per line
-                for (i32 i : visible)
-                {
-                    clip += tags[i].name + "\n";
-                }
-                ImGui::SetClipboardText(clip.c_str());
-                s_pc.tag_status = "Copied " + std::to_string(visible.size()) + " tag names to the clipboard.";
-            }
-            ImGui::SetItemTooltip("Copy the visible tag names (one per line) to edit in Excel or a text editor,\n"
-                "then paste the edited list back into the first box.");
-            ImGui::SameLine();
-            if (ImGui::Button("Fill with current"))
-            {
-                for (i32 i : visible)
-                {
-                    newTags[i] = tags[i].name;
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Clear"))
-            {
-                for (i32 i : visible)
-                {
-                    newTags[i].clear();
-                }
-                s_pc.tag_errors.clear();
-                s_pc.tag_status.clear();
-            }
-            ImGui::SameLine();
-            ImGui::BeginDisabled(changedCount == 0 || problemCount > 0);
-            if (ImGui::Button("Apply rename"))
-            {
-                std::unordered_map<std::string, std::string> renames;     // full old name -> new
-                for (u64 i = 0; i < tags.size(); ++i)
-                {
-                    if (state[i] == TagRowState_Changed)
-                    {
-                        renames[CdTagFullName(&tags[i])] = newTags[i];
-                    }
-                }
-                CdRenameReport rep;
-                if (CdTagsRename(s_pc.root, renames, &rep))
-                {
-                    s_pc.tag_status = "Renamed " + std::to_string(rep.tagsRenamed) + " tags and " +
-                        std::to_string(rep.refsUpdated) + " references in " +
-                        std::to_string(rep.sourcesChanged) + " expressions. Save to write the file.";
-                    s_pc.tag_errors.clear();
-                    CdTagIndexBuild(s_pc.root, &s_pc.tags.data);          // names changed -> rebuild
-                    newTags.assign(s_pc.tags.data.tags.size(), std::string());
-                    ImGui::EndDisabled();
-                    return;                                                 // tags[] was rebuilt
-                }
-                s_pc.tag_status = "Nothing renamed:";
-                s_pc.tag_errors = rep.errors;
-            }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::TextDisabled("%d changed", changedCount);
-            if (problemCount)
-            {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%d problem(s)", problemCount);
-            }
-            if (!s_pc.tag_status.empty())
-            {
-                ImGui::TextWrapped("%s", s_pc.tag_status.c_str());
-            }
-            for (const std::string& e : s_pc.tag_errors)
-            {
-                ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "  %s", e.c_str());
-            }
-
-            // ---- table -------------------------------------------------------------
-            const ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
-                ImGuiTableFlags_BordersOuter | ImGuiTableFlags_ScrollY |
-                ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp;
-            if (!ImGui::BeginTable("##crimson_tags", 4, tableFlags, ImVec2(0.0f, -FLT_MIN)))
-            {
-                return;
-            }
-            ImGui::TableSetupScrollFreeze(0, 1);                               // header stays visible
-            ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed);
-            ImGui::TableSetupColumn("Current tag", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-            ImGui::TableSetupColumn("New tag", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-            ImGui::TableSetupColumn("Refs", ImGuiTableColumnFlags_WidthFixed);
-            ImGui::TableHeadersRow();
-
-            i32 pasteRow = -1;                                      // visible[] position pasted into
-
-            ImGuiListClipper clipper;
-            clipper.Begin((i32)visible.size());
-            while (clipper.Step())
-            {
-                for (i32 row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
-                {
-                    const i32      i = visible[row];
-                    const CdTag& tag = tags[i];
-                    ImGui::TableNextRow();
-                    ImGui::PushID(i);
-
-                    switch (state[i])
-                    {
-                    case TagRowState_Changed:
-                    {
-                        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(40, 110, 60, 90));
-                    } break;
-                    case TagRowState_Invalid:
-                    case TagRowState_Duplicate:
-                    {
-                        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(150, 40, 40, 110));
-                    } break;
-                    default: break;
-                    }
-
-                    ImGui::TableSetColumnIndex(0);
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextDisabled("%d", i + 1);
-
-                    ImGui::TableSetColumnIndex(1);
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextUnformatted(tag.name.c_str());
-
-                    ImGui::TableSetColumnIndex(2);
-                    ImGui::SetNextItemWidth(-FLT_MIN);
-                    ImguiInputTextDynamicSize("##new", tag.name.c_str(), newTags[i], 0);
-                    if (ImGui::IsItemActive() && ImguiPasteShortcutPressed())
-                    {
-                        const char* clip = ImGui::GetClipboardText();
-                        if (clip && (strchr(clip, '\n') || strchr(clip, '\r')))
-                        {
-                            pasteRow = row;                         // handled after the loop
-                        }
-                    }
-                    if (state[i] == TagRowState_Invalid && ImGui::IsItemHovered())
-                    {
-                        ImGui::SetTooltip("Allowed: letters, digits, _ . : [ ] ,");
-                    }
-                    else if (state[i] == TagRowState_Duplicate && ImGui::IsItemHovered())
-                    {
-                        ImGui::SetTooltip("Another tag already has (or will get) this name.");
-                    }
-
-                    ImGui::TableSetColumnIndex(3);
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextDisabled("%d", (i32)CdTagIndexRefsTo(&s_pc.tags.data, &tag).size());
-
-                    ImGui::PopID();
-                }
-            }
-            ImGui::EndTable();
-
-            // ---- multi-line paste, frame 2: write the lines -------------------------
-            // (after this frame's widgets ran ImGui's deactivation re-apply)
-            if (s_tagPaste.active)
-            {
-                for (u64 k = 0; k < s_tagPaste.rows.size(); ++k)
-                {
-                    if (s_tagPaste.rows[k] < (i32)newTags.size())
-                    {
-                        newTags[s_tagPaste.rows[k]] = s_tagPaste.lines[k];
-                    }
-                }
-                s_tagPaste = TagPastePending();
-            }
-
-            // ---- multi-line paste, frame 1: split, pick target rows, drop focus ------
-            if (pasteRow >= 0)
-            {
-
-                std::vector<std::string> lines = TagPasteSplitLines(ImGui::GetClipboardText());
-                s_tagPaste = TagPastePending();
-                s_tagPaste.active = true;
-                u64 n = 0;
-                for (; n < lines.size() && pasteRow + (i32)n < (i32)visible.size(); ++n)
-                {
-                    s_tagPaste.rows.push_back(visible[pasteRow + n]);
-                    s_tagPaste.lines.push_back(lines[n]);
-                }
-                ImGui::ClearActiveID();                             // stop editing the pasted-into box
-                s_pc.tag_status = "Pasted " + std::to_string(n) + " line(s) starting at row " +
-                    std::to_string(visible[pasteRow] + 1) + ".";
-                if (n < lines.size())
-                {
-                    s_pc.tag_status += " " + std::to_string(lines.size() - n) + " line(s) did not fit (past the last row).";
-                }
+            case AsyncStatus_FetchedSuccess:[[fallthrough]];
+            case AsyncStatus_FetchedFailed: [[fallthrough]];
+            case AsyncStatus_Completed:     [[fallthrough]];
+            default:
+                CrimsonTagsPanel();
+                break;
             }
         }
-        ImGui::EndChild();
+        ImGui::EndChild();          // always, even when BeginChild() returns false
     }
 }
