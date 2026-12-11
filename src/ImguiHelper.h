@@ -16,6 +16,9 @@ void ImguiDrawDashedLine(ImDrawList* drawList, ImVec2 p1, ImVec2 p2, ImU32 col, 
 void ImguiDrawDashedRect(ImDrawList* drawList, ImVec2 p_min, ImVec2 p_max, ImU32 col, float thickness, float dash_len, float dash_gap);
 bool ImguiInputTextDynamicSize(const char* title, const char* hint, std::string& s, ImGuiInputTextFlags flags = ImGuiInputTextFlags_None);
 
+/* Paste shortcut pressed this frame (Ctrl+V, Cmd+V, Shift+Insert)? */
+bool ImguiPasteShortcutPressed();
+
 union SysIP4;
 //union SysIP6;
 struct SysIP4AndSubnet;

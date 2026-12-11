@@ -422,6 +422,24 @@ bool ImguiInputTextDynamicSize(const char* title, const char* hint, std::string&
     return ImGui::InputTextWithHint(title, hint, s.data(), s.capacity(), flags | ImGuiInputTextFlags_CallbackResize, ImguiDynamicTextCallback, &s);
 }
 
+
+
+
+
+
+bool ImguiPasteShortcutPressed()
+{
+    ImGuiIO& io  = ImGui::GetIO();
+    bool     mod = io.KeyCtrl || io.KeySuper;
+    return (mod && ImGui::IsKeyPressed(ImGuiKey_V, false)) ||
+           (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Insert, false));
+}
+
+
+
+
+
+
 bool ImguiEdit(SysIP4& a, bool align_right)
 {
     const u8 step = 1;

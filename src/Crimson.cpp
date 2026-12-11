@@ -211,16 +211,16 @@ struct CdFlzLongMatch                 // ctrl >= 0xE0          (len >= 9)
 #define CD32_MAX_LITERAL_RUN   32u
 
 /* Decompress a whole .cd32 image ("LZ" + stream) into *out. */
-inline bool CdDecompress(const void* data, u64 n, std::string* out)
+inline bool CdDecompress(const ArrayView<u8> in, std::string* out)
 {
-    VALIDATE_V(data && out, false);
-    const u8* src = (const u8*)data;
-    VALIDATE_VM(n >= 3 && src[0] == 'L' && src[1] == 'Z', false, LogLevel_Error,
+    VALIDATE_V(in.data && out, false);
+    const u8* src = (const u8*)in.data;
+    VALIDATE_VM(in.count >= 3 && src[0] == 'L' && src[1] == 'Z', false, LogLevel_Error,
                 "cd32: bad magic (expected \"LZ\")");
     VALIDATE_VM((src[2] >> 5) == 1, false, LogLevel_Error, "cd32: not a FastLZ level-2 stream");
  
     out->clear();
-    out->reserve(n * 16);
+    out->reserve(in.count * 16);
     u64 ip   = 2;
     u32 ctrl = src[ip++] & 31;
  
@@ -235,17 +235,17 @@ inline bool CdDecompress(const void* data, u64 n, std::string* out)
                 u32 code;
                 do
                 {
-                    VALIDATE_VM(ip < n, false, LogLevel_Error, "cd32: truncated stream");
+                    VALIDATE_VM(ip < in.count, false, LogLevel_Error, "cd32: truncated stream");
                     code = src[ip++];
                     len += code;
                 } while (code == 255);
             }
-            VALIDATE_VM(ip < n, false, LogLevel_Error, "cd32: truncated stream");
+            VALIDATE_VM(ip < in.count, false, LogLevel_Error, "cd32: truncated stream");
             u32 code = src[ip++];
             u64 dist = (u64)ofs + code + 1;
             if (code == 255 && ofs == (31u << 8))           // far match
             {
-                VALIDATE_VM(ip + 2 <= n, false, LogLevel_Error, "cd32: truncated stream");
+                VALIDATE_VM(ip + 2 <= in.count, false, LogLevel_Error, "cd32: truncated stream");
                 dist = (((u64)src[ip] << 8) | src[ip + 1]) + CD32_MAX_L2_DISTANCE + 1;
                 ip += 2;
             }
@@ -261,11 +261,11 @@ inline bool CdDecompress(const void* data, u64 n, std::string* out)
         else                                                // literal run
         {
             u32 cnt = ctrl + 1;
-            VALIDATE_VM(ip + cnt <= n, false, LogLevel_Error, "cd32: truncated stream");
+            VALIDATE_VM(ip + cnt <= in.count, false, LogLevel_Error, "cd32: truncated stream");
             out->append((const char*)(src + ip), cnt);
             ip += cnt;
         }
-        if (ip >= n)
+        if (ip >= in.count)
         {
             break;
         }
@@ -278,13 +278,13 @@ inline bool CdDecompress(const void* data, u64 n, std::string* out)
    stream) in *out. Any FastLZ level-2 decoder can read it. The bytes differ
    from Crimson's own output (FastLZ allows many valid encodings) but decode
    to the same text. chainDepth trades speed for size (8..256 is sensible). */
-inline bool CdCompress(const u8* in, u64 n, std::vector<u8>* out, i32 chainDepth = 32)
+inline bool CdCompress(const ArrayView<u8> in, std::vector<u8>* out, i32 chainDepth = 32)
 {
-    VALIDATE_V(in && out, false);
-    VALIDATE_VM(n > 0, false, LogLevel_Error, "cd32: nothing to compress");
+    VALIDATE_V(in.data && in.count && out, false);
+    VALIDATE_VM(in.count > 0, false, LogLevel_Error, "cd32: nothing to compress");
 
     out->clear();
-    out->reserve(n / 8 + 64);
+    out->reserve(in.count / 8 + 64);
     out->push_back('L');
     out->push_back('Z');
     bool first = true;                       // first token carries level bit
@@ -303,7 +303,7 @@ inline bool CdCompress(const u8* in, u64 n, std::vector<u8>* out, i32 chainDepth
                 first = false;
             }
             out->push_back(ctrl);
-            out->insert(out->end(), in + litStart, in + litStart + cnt);
+            out->insert(out->end(), in.data + litStart, in.data + litStart + cnt);
             litStart += cnt;
             litLen   -= cnt;
         }
@@ -321,7 +321,7 @@ inline bool CdCompress(const u8* in, u64 n, std::vector<u8>* out, i32 chainDepth
     const u32 hashBits = 16;
     const u32 none     = 0xFFFFFFFFu;
     std::vector<u32> head((u64)1 << hashBits, none);
-    std::vector<u32> prev(n, none);
+    std::vector<u32> prev(in.count, none);
     auto hash3 = [&](u64 p) -> u32
     {
         u32 v = (u32)in[p] | ((u32)in[p + 1] << 8) | ((u32)in[p + 2] << 16);
@@ -329,7 +329,7 @@ inline bool CdCompress(const u8* in, u64 n, std::vector<u8>* out, i32 chainDepth
     };
     auto insert = [&](u64 p)
     {
-        if (p + 3 > n)
+        if (p + 3 > in.count)
         {
             return;
         }
@@ -339,11 +339,11 @@ inline bool CdCompress(const u8* in, u64 n, std::vector<u8>* out, i32 chainDepth
     };
 
     u64 i = 0;
-    while (i < n)
+    while (i < in.count)
     {
         u64 bestLen  = 0;
         u64 bestDist = 0;
-        if (i > 0 && i + 3 <= n)
+        if (i > 0 && i + 3 <= in.count)
         {
             u32 cand  = head[hash3(i)];
             i32 depth = chainDepth;
@@ -355,7 +355,7 @@ inline bool CdCompress(const u8* in, u64 n, std::vector<u8>* out, i32 chainDepth
                     break;                                  // chain only gets older
                 }
                 u64 len    = 0;
-                u64 maxLen = n - i;
+                u64 maxLen = in.count - i;
                 while (len < maxLen && in[cand + len] == in[i + len])
                 {
                     ++len;
@@ -431,7 +431,11 @@ inline bool CdCompress(const u8* in, u64 n, std::vector<u8>* out, i32 chainDepth
 
 inline bool CdCompressText(const std::string& text, std::vector<u8>* out, i32 chainDepth = 32)
 {
-    return CdCompress((const u8*)text.data(), text.size(), out, chainDepth);
+    ArrayView<u8> view = {
+        .count = text.size(),
+        .data = (u8*)text.c_str(),
+    };
+    return CdCompress(view, out, chainDepth);
 }
 
 /* ----------------------------------------------------------------------- */
@@ -449,18 +453,18 @@ enum CdValueKind
 
 struct CdValue
 {
-    CdValueKind            kind     = CdValueKind_Raw;
-    u64                      u        = 0;   // Int (Blob: byte count as parsed)
-    std::vector<std::string> list;           // List items as written ("640", "602.35")
-    std::string              str;            // String / Guid / Raw text
-    std::vector<u8>          blob;           // Blob bytes
-    u64                      padWidth = 0;   // '=' column as read (0 = node default)
+    CdValueKind             kind     = CdValueKind_Raw;
+    u64                     u        = 0;   // Int (Blob: byte count as parsed)
+    std::vector<std::string>list;           // List items as written ("640", "602.35")
+    std::string             str;            // String / Guid / Raw text
+    std::vector<u8>         blob;           // Blob bytes
+    u64                     padWidth = 0;   // '=' column as read (0 = node default)
 };
 
 struct CdProp
 {
     std::string key;
-    CdValue   value;
+    CdValue     value;
 };
 
 struct CdNodeSlot                          // file order of props / kids
@@ -471,12 +475,12 @@ struct CdNodeSlot                          // file order of props / kids
 
 struct CdNode
 {
-    std::string               name;          // "" for anonymous "{"
-    i8                        open = '{';    // '{' object, '[' list
+    std::string             name;          // "" for anonymous "{"
+    i8                      open = '{';    // '{' object, '[' list
     std::vector<CdProp>     props;         // ordered, keys may repeat
     std::vector<CdNode*>    kids;          // owned
     std::vector<CdNodeSlot> order;         // interleaving of props / kids
-    u64                       keyWidth = 0;  // default '=' column
+    u64                     keyWidth = 0;  // default '=' column
 };
 
 /* ---- values ------------------------------------------------------------ */
@@ -593,19 +597,6 @@ inline void CdNodeDestroy(CdNode* n)
     delete n;
 }
 
-inline CdValue* CdNodeGetProp(CdNode* n, const std::string& key)
-{
-    VALIDATE_V(n, nullptr);
-    for (CdProp& p : n->props)
-    {
-        if (p.key == key)
-        {
-            return &p.value;
-        }
-    }
-    return nullptr;
-}
-
 inline const CdValue* CdNodeGetProp(const CdNode* n, const std::string& key)
 {
     VALIDATE_V(n, nullptr);
@@ -618,6 +609,11 @@ inline const CdValue* CdNodeGetProp(const CdNode* n, const std::string& key)
     }
     return nullptr;
 }
+inline CdValue* CdNodeGetProp(CdNode* n, const std::string& key)
+{
+    return CdNodeGetProp(n, key);
+}
+
 
 inline u64 CdNodeGetInt(const CdNode* n, const std::string& key, u64 def = 0)
 {
@@ -723,26 +719,37 @@ inline CdValue* CdNodeSetStr(CdNode* n, const std::string& key, const std::strin
     return CdNodeSetProp(n, key, CdValueMakeStr(s));
 }
 
+static void CdNodeOrderRemove(CdNode* n, u64 index)
+{
+    for (u64 s = 0; s < n->order.size(); )
+    {
+        if (n->order[s].isNode && n->order[s].index == index)
+        {
+            n->order.erase(n->order.begin() + s);
+            continue;
+        }
+        if (n->order[s].isNode && n->order[s].index > index)
+        {
+            --n->order[s].index;
+        }
+        ++s;
+    }
+}
 /* Detach child i and return it (caller now owns it). */
 inline CdNode* CdNodeDetachChild(CdNode* n, u64 i)
 {
     VALIDATE_V(n && i < n->kids.size(), nullptr);
     CdNode* c = n->kids[i];
     n->kids.erase(n->kids.begin() + i);
-    for (u64 s = 0; s < n->order.size(); )
-    {
-        if (n->order[s].isNode && n->order[s].index == i)
-        {
-            n->order.erase(n->order.begin() + s);
-            continue;
-        }
-        if (n->order[s].isNode && n->order[s].index > i)
-        {
-            --n->order[s].index;
-        }
-        ++s;
-    }
+    CdNodeOrderRemove(n, i);
     return c;
+}
+inline bool CdNodeRemoveProp(CdNode* n, u64 i)
+{
+    VALIDATE_V(n && i < n->props.size(), false);
+    n->props.erase(n->props.begin() + i);
+    CdNodeOrderRemove(n, i);
+    return true;
 }
 
 inline bool CdNodeRemoveChild(CdNode* n, u64 i)
@@ -756,25 +763,17 @@ inline bool CdNodeRemoveChild(CdNode* n, u64 i)
     return true;
 }
 
-inline bool CdNodeRemoveProp(CdNode* n, u64 i)
+// "Program:Main.Pump"
+const char* _s_cd_program_scope = "Program:";
+inline bool CdTagIsProgramScoped(const std::string& name)
 {
-    VALIDATE_V(n && i < n->props.size(), false);
-    n->props.erase(n->props.begin() + i);
-    for (u64 s = 0; s < n->order.size(); )
-    {
-        if (!n->order[s].isNode && n->order[s].index == i)
-        {
-            n->order.erase(n->order.begin() + s);
-            continue;
-        }
-        if (!n->order[s].isNode && n->order[s].index > i)
-        {
-            --n->order[s].index;
-        }
-        ++s;
-    }
-    return true;
+    return name.compare(0, sizeof(_s_cd_program_scope) - 1, _s_cd_program_scope) == 0;
 }
+inline std::string CdTagScopedName(const std::string& program, const std::string& name)
+{
+    return program.empty() ? name : _s_cd_program_scope + program + "." + name;
+}
+
 
 /* ---- parser ------------------------------------------------------------ */
 inline i32 CdHexDigit(i8 c)
@@ -873,36 +872,21 @@ FAIL;                                                                           
 CdNodeDestroy(root);                                                                    \
 return nullptr
 
-    //auto fail = [&](const std::string& msg, const std::string& line) -> bool
-    //{
-    //    Log(__FILENAME__, __LINE__, LogLevel_Error, "cd32: line %llu: %s: %s",
-    //        (unsigned long long)lineNo, msg.c_str(), line.c_str());
-    //    FAIL;
-    //    CdNodeDestroy(root);
-    //    return false;
-    //};
-
-    while (pos < text.size())
+    const char* cur = text.c_str();
+    while (cur && *cur)
     {
-        u64 eol = text.find('\n', pos);
-        if (eol == std::string::npos)
-        {
-            eol = text.size();
-        }
-        std::string line = text.substr(pos, eol - pos);
-        pos = eol + 1;
+        u64 len = 0;
+        const char* next = StringGetNextLine(cur, &len);
+        std::string line(cur, len);
+        cur = next;
         ++lineNo;
-        if (!line.empty() && line.back() == '\r')
-        {
-            line.pop_back();
-        }
 
         u64 ind = line.find_first_not_of(' ');
         if (ind == std::string::npos)
         {
             continue;
         }
-        std::string s = line.substr(ind);
+        const std::string s = line.substr(ind);
 
         if (s == "}" || s == "]")
         {
@@ -1170,11 +1154,15 @@ inline bool CdTreeSerialize(const CdNode* root, std::string* out)
 inline CdNode* CdLoad(const std::string& path)
 {
     std::string raw;
-    if (!FileRead(path.c_str(), raw))
+    if (!FileRead(path.c_str(), raw) || raw.empty())
         return nullptr;
 
     std::string text;
-    if (!CdDecompress(raw.c_str(), raw.size() - 1, &text))
+    ArrayView<u8> view = {
+        .count = raw.size() - 1,
+        .data = (u8*)raw.c_str(),
+    };
+    if (!CdDecompress(view, &text))
         return nullptr;
 
     return CdTreeParse(text);
@@ -1731,8 +1719,8 @@ inline bool CdTagsRename(CdNode* root, const std::unordered_map<std::string, std
     {
         const CdTag& t = ix.tags[td.first];
         std::vector<const CdTagRef*> refs = CdTagIndexRefsTo(&ix, &t);
-        report->log.push_back(CdTagFullName(&t) + " -> " + td.second + "  (" +
-                              std::to_string(refs.size()) + " references)");
+        
+        report->log.push_back(ToString("%s -> %i (%i references)", CdTagFullName(&t).c_str(), td.second.c_str(), refs.size()));
         for (const CdTagRef* r : refs)
         {
             report->log.push_back("    " + r->path);
@@ -1805,34 +1793,6 @@ inline bool CdTagsRename(CdNode* root, const std::unordered_map<std::string, std
     return true;
 }
 
-/* Build a rename map for a tag and all its members/elements:
-   "W6_FIT0101" -> "W6_FIT0102" also renames "W6_FIT0101.Alarm_Reset",
-   "W6_FIT0101[3]" ... but not "W6_FIT01010". Pass a device name to limit
-   it to one device (keys are then device-qualified).                     */
-inline std::unordered_map<std::string, std::string>
-CdTagsPrefixRenames(const CdTagIndex* ix, const std::string& oldBase, const std::string& newBase,
-                      const std::string& device = "")
-{
-    std::unordered_map<std::string, std::string> m;
-    VALIDATE_V(ix && !oldBase.empty(), m);
-    for (const CdTag& t : ix->tags)
-    {
-        if (!device.empty() && t.deviceName != device)
-        {
-            continue;
-        }
-        bool hit = t.name == oldBase ||
-                   (t.name.size() > oldBase.size() &&
-                    t.name.compare(0, oldBase.size(), oldBase) == 0 &&
-                    (t.name[oldBase.size()] == '.' || t.name[oldBase.size()] == '['));
-        if (hit)
-        {
-            m[device.empty() ? t.name : CdTagFullName(&t)] = newBase + t.name.substr(oldBase.size());
-        }
-    }
-    return m;
-}
-
 /* ----------------------------------------------------------------------- */
 /*  Base tags (UDT instances)                                               */
 /* ----------------------------------------------------------------------- */
@@ -1843,7 +1803,7 @@ CdTagsPrefixRenames(const CdTagIndex* ix, const std::string& oldBase, const std:
    and groups all of them. Plain tags (W6_24VDC_POWER_FAIL) are a group of
    one. Program-scoped names keep their scope: "Program:Main.Pump.Run" ->
    base "Program:Main.Pump".
-   Renaming a base renames every member (CdTagsPrefixRenames) and, through
+   Renaming a base renames every member and, through
    CdTagsRename, every reference to every member.
 */
 struct CdTagGroup
@@ -1859,7 +1819,7 @@ struct CdTagGroup
 inline std::string CdTagBaseName(const std::string& name)
 {
     u64 start = 0;
-    if (name.compare(0, 8, "Program:") == 0)
+    if (CdTagIsProgramScoped(name))
     {
         u64 dot = name.find('.');
         if (dot == std::string::npos)
@@ -1953,13 +1913,7 @@ struct CdPlcTag
 
 inline std::string CdTrim(const std::string& s)
 {
-    u64 b = s.find_first_not_of(" \t\r\n");
-    if (b == std::string::npos)
-    {
-        return std::string();
-    }
-    u64 e = s.find_last_not_of(" \t\r\n");
-    return s.substr(b, e - b + 1);
+    return StringGetTrimmedSubstring(s, " \t\r\n");
 }
 
 inline bool CdPlcIsIdentChar(u8 c)
@@ -2014,7 +1968,7 @@ inline bool CdPlcL5KParseDecl(const std::string& stmt, const std::string& progra
     }
     CdPlcTag t;
     std::string name = s.substr(0, i);
-    t.name = program.empty() ? name : "Program:" + program + "." + name;
+    t.name = CdTagScopedName(program, name);
 
     std::string rest = CdTrim(s.substr(i));
     if (rest.size() > 3 && (rest.compare(0, 2, "OF") == 0 || rest.compare(0, 2, "of") == 0) &&
@@ -2119,16 +2073,13 @@ inline bool CdPlcTagsParseL5K(const std::string& text, std::vector<CdPlcTag>* ou
     std::string stmt;
     i32         depth = 0;
     inStr = false;
-    u64 pos = 0;
-    while (pos < clean.size())
+    const char* cur = clean.c_str();
+    while (cur && *cur)
     {
-        u64 eol = clean.find('\n', pos);
-        if (eol == std::string::npos)
-        {
-            eol = clean.size();
-        }
-        std::string line = clean.substr(pos, eol - pos);
-        pos = eol + 1;
+        u64 len = 0;
+        const char* next = StringGetNextLine(cur, &len);
+        const std::string line(cur, len);
+        cur = next;
 
         if (CdTrim(stmt).empty() && !inStr)
         {
@@ -2408,114 +2359,7 @@ inline std::string CdTagIndexPlcFilePath(const CdTagIndex* ix, std::string* devi
 }
 
 
-//
-//
-//
-//
-//
-//
-//
-
-static i32 PrintTagList(CdNode* root)
-{
-    CdTagIndex ix;
-    if (!CdTagIndexBuild(root, &ix))
-    {
-        return 2;
-    }
-    printf("%-6s %-40s %5s %4s  %s\n", "Device", "TagName", "Slot", "Type", "Refs");
-    for (const CdTag& t : ix.tags)
-    {
-        printf("%-6s %-40s %5u %4u  %llu\n", t.deviceName.c_str(), t.name.c_str(), t.slot, t.type,
-               (unsigned long long)CdTagIndexRefsTo(&ix, &t).size());
-    }
-    printf("\n%llu tags, %llu references", (unsigned long long)ix.tags.size(),
-           (unsigned long long)ix.refs.size());
-    if (!ix.dangling.empty())
-    {
-        printf(", %llu to names not in any device map:\n", (unsigned long long)ix.dangling.size());
-        for (u64 i : ix.dangling)
-        {
-            printf("  %s  @ %s\n", ix.refs[i].fullName.c_str(), ix.refs[i].path.c_str());
-        }
-    }
-    printf("\n");
-    return 0;
-}
- 
-static i32 PrintTagRefs(CdNode* root, const std::string& name)
-{
-    CdTagIndex ix;
-    if (!CdTagIndexBuild(root, &ix))
-    {
-        return 2;
-    }
-    const CdTag* t = CdTagIndexFind(&ix, name);
-    if (!t)
-    {
-        fprintf(stderr, "no tag \"%s\"\n", name.c_str());
-        return 1;
-    }
-    std::vector<const CdTagRef*> refs = CdTagIndexRefsTo(&ix, t);
-    printf("%s  slot %u  type %u  addr 0x%08X  -- %llu references\n",
-           CdTagFullName(t).c_str(), t->slot, t->type, t->addr.raw, (unsigned long long)refs.size());
-    for (const CdTagRef* r : refs)
-    {
-        printf("  %s\n", r->path.c_str());
-    }
-    return 0;
-}
- 
-/* "OLD=NEW" / "OLD.*=NEW" / "PLC1.OLD.*=NEW" -> entries in *renames. */
-static bool AddRenameArg(const CdTagIndex* ix, const std::string& arg,
-                         std::unordered_map<std::string, std::string>* renames)
-{
-    u64 eq = arg.find('=');
-    if (eq == std::string::npos)
-    {
-        fprintf(stderr, "bad argument (expected OLD=NEW): %s\n", arg.c_str());
-        return false;
-    }
-    std::string oldName = arg.substr(0, eq);
-    std::string newName = arg.substr(eq + 1);
- 
-    bool isPrefix = oldName.size() > 2 && oldName.compare(oldName.size() - 2, 2, ".*") == 0;
-    if (!isPrefix)
-    {
-        (*renames)[oldName] = newName;
-        return true;
-    }
- 
-    oldName.resize(oldName.size() - 2);
-    std::string device;                                     // optional "PLC1." prefix
-    for (const CdTag& t : ix->tags)
-    {
-        std::string prefix = t.deviceName + ".";
-        if (!t.deviceName.empty() && oldName.compare(0, prefix.size(), prefix) == 0)
-        {
-            device  = t.deviceName;
-            oldName = oldName.substr(prefix.size());
-            break;
-        }
-    }
-    std::unordered_map<std::string, std::string> m = CdTagsPrefixRenames(ix, oldName, newName, device);
-    if (m.empty())
-    {
-        fprintf(stderr, "warning: nothing matches %s.*\n", oldName.c_str());
-    }
-    renames->insert(m.begin(), m.end());
-    return true;
-}
-
-
-//
-//
-//
-//
-//
-//
-//
-//
+/* ----  ---- */
 
 /* One row of the tag table: a Crimson base tag, a PLC-file tag, or both. */
 struct CrimsonTagRow
@@ -2549,18 +2393,6 @@ static struct ParsedCrimson {
 
 
 
-CdNode* GetChild(CdNode* root, const char* name)
-{
-    for (i32 i = 0; i < root->kids.size(); i++)
-    {
-        if (StringCompare(StringCase_Sensitive, root->kids[i]->name.c_str(), name))
-        {
-            return root->kids[i];
-        }
-    }
-    return nullptr;
-}
-
 void CrimsonInit(CrimsonData** data)
 {
     VALIDATE(data && !(*data));
@@ -2579,7 +2411,7 @@ struct ParseCrimsonJob : Job
         ZoneScopedN("ParseCrimsonJob");
         if (load_status)
             *load_status = AsyncStatus_Fetching;
-        if (filepath.empty() || !fs::exists(filepath))
+        if (filepath.empty() || !FileExists(ToString(filepath).c_str()))
         {
             LOG(LogLevel_Error, "Failed to find file: %s", ToString(filepath).c_str());
             //FAIL;
@@ -2672,15 +2504,6 @@ static std::vector<std::string> TagPasteSplitLines(const char* text)
     return lines;
 }
 
-/* Paste shortcut pressed this frame (Ctrl+V, Cmd+V, Shift+Insert)? */
-static bool ImguiPasteShortcutPressed()
-{
-    ImGuiIO& io  = ImGui::GetIO();
-    bool     mod = io.KeyCtrl || io.KeySuper;
-    return (mod && ImGui::IsKeyPressed(ImGuiKey_V, false)) ||
-           (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Insert, false));
-}
-
 /* Row state used for colouring and for the Apply button. */
 enum TagRowState
 {
@@ -2689,6 +2512,7 @@ enum TagRowState
     TagRowState_NotInPlc,     // changed, but the new name is not in the PLC tag file (warning)
     TagRowState_Invalid,      // bad characters
     TagRowState_Duplicate,    // would collide with another base tag
+    TagRowState_Count,
 };
 
 /* Is the tag used? */
@@ -2728,6 +2552,8 @@ static const ImU32 s_tagUseColor[] =
 };
 static const char* s_tagUseName[] = { "Used", "Unused", "PLC only" };
 #define CRIMSON_TAG_MISSING_COLOR IM_COL32(235, 90, 90, 255)
+#define CRIMSON_COLOR_ERROR ImVec4(1.0f, 0.4f, 0.4f, 1.0f)
+#define CRIMSON_COLOR_WARNING ImVec4(0.9f, 0.7f, 0.25f, 1.0f)
 
 static CrimsonTagUse CrimsonTagRowUse(const CrimsonTagRow& r)
 {
@@ -2845,23 +2671,23 @@ static void CrimsonLoadPlcFile(const std::string& path)
     }
     s_pc.plc_tags.swap(tags);
     s_pc.plc_file   = Path(path);
-    s_pc.plc_status = std::to_string(s_pc.plc_tags.size()) + " tags in the PLC tag file.";
+    s_pc.plc_status = ToString("%i tags in the PLC tag file.", s_pc.plc_tags.size());
 }
 
 /* Is newBase usable as a base tag name for this row? */
-static bool TagBaseNameIsValid(const CrimsonTagRow& r, const std::string& newBase)
+static bool TagBaseNameIsValid(const CrimsonTagRow& r, const std::string& new_base)
 {
-    if (!CdTagNameIsValid(newBase) || newBase.find_first_of("[],") != std::string::npos)
+    if (!CdTagNameIsValid(new_base) || new_base.find_first_of("[],") != std::string::npos)
     {
         return false;
     }
-    bool scoped = r.base.compare(0, 8, "Program:") == 0;     // "Program:Main.Pump"
+    bool scoped = CdTagIsProgramScoped(r.base);     // "Program:Main.Pump"
     u64  dots   = 0;
-    for (i8 c : newBase)
+    for (i8 c : new_base)
     {
         dots += c == '.';
     }
-    return scoped ? (newBase.compare(0, 8, "Program:") == 0 && dots == 1) : dots == 0;
+    return scoped ? (CdTagIsProgramScoped(new_base) && dots == 1) : dots == 0;
 }
 
 /* Rebuild s_pc.order: file order, or sorted A-Z by tag name (natural
@@ -2943,6 +2769,16 @@ static void CrimsonTagStatusCell(const CrimsonTagRow& r)
         }
     }
 }
+
+struct CrimsonTagRowStyle { ImU32 bg; const char* tooltip; };
+static const CrimsonTagRowStyle s_tagRowStyle[TagRowState_Count] = 
+{
+    /* Unchanged */ { 0,                           nullptr },
+    /* Changed   */ { IM_COL32( 40, 110, 60,  90), nullptr },
+    /* NotInPlc  */ { IM_COL32(150, 110, 30, 100), "This name is not in the PLC tag file. The rename is allowed,\nbut Crimson will not find the tag unless the PLC has it." },
+    /* Invalid   */ { IM_COL32(150,  40, 40, 110), "Base tag name only: letters, digits, _ and : (no '.', '[', ']' or ',')." },
+    /* Duplicate */ { IM_COL32(150,  40, 40, 110), "Another base tag already has (or will get) this name." },
+};
 
 /* Contents of the "Crimson Tags" child window. Safe to return early:
    the caller always calls EndChild().                                      */
@@ -3034,6 +2870,7 @@ static void CrimsonTagsPanel()
     std::vector<i32> editable;                              // visible rows that are in Crimson
     visible.reserve(rows.size());
     const std::string& f = s_pc.tag_filter;
+    const char* fc = f.c_str();
     for (i32 r : s_pc.order)
     {
         CrimsonTagUse use = CrimsonTagRowUse(rows[r]);
@@ -3047,19 +2884,19 @@ static void CrimsonTagsPanel()
             continue;
         }
         bool hit = f.empty() ||
-                   ImStristr(rows[r].base.c_str(), nullptr, f.c_str(), nullptr) ||
-                   ImStristr(newTags[r].c_str(), nullptr, f.c_str(), nullptr);
+                    StringFindFirst(rows[r].base.c_str(), fc) || 
+                    StringFindFirst(newTags[r].c_str(), fc);
         if (!hit && rows[r].plc >= 0)
         {
             const std::string& d = s_pc.plc_tags[rows[r].plc].description;
-            hit = ImStristr(d.c_str(), nullptr, f.c_str(), nullptr) != nullptr;
+            hit = StringFindFirst(d.c_str(), fc) != nullptr;
         }
         if (!hit && rows[r].group >= 0)
         {
             const CdTagGroup& g = groups[rows[r].group];
             for (u64 k = 0; !hit && k < g.tags.size(); ++k)
             {
-                hit = ImStristr(ix.tags[g.tags[k]].name.c_str(), nullptr, f.c_str(), nullptr) != nullptr;
+                hit = StringFindFirst(ix.tags[g.tags[k]].name.c_str(), fc) != nullptr;
             }
         }
         if (hit)
@@ -3101,7 +2938,7 @@ static void CrimsonTagsPanel()
             clip += rows[r].base + "\n";
         }
         ImGui::SetClipboardText(clip.c_str());
-        s_pc.tag_status = "Copied " + std::to_string(editable.size()) + " tag names to the clipboard.";
+        s_pc.tag_status = ToString("Copied %i tag names to the clipboard.", editable.size());
     }
     ImGui::SetItemTooltip("Copy the visible Crimson tag names (one per line) to edit in Excel or a text editor,\n"
                           "then paste the edited list back into the first box. PLC-only rows are skipped.");
@@ -3170,12 +3007,12 @@ static void CrimsonTagsPanel()
     if (problemCount)
     {
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%d problem(s)", problemCount);
+        ImGui::TextColored(CRIMSON_COLOR_ERROR, "%d problem(s)", problemCount);
     }
     if (warnCount)
     {
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.9f, 0.7f, 0.25f, 1.0f), "%d new name(s) not in PLC file", warnCount);
+        ImGui::TextColored(CRIMSON_COLOR_WARNING, "%d new name(s) not in PLC file", warnCount);
     }
 
     if (apply)
@@ -3196,10 +3033,8 @@ static void CrimsonTagsPanel()
         CdRenameReport rep;
         if (CdTagsRename(s_pc.root, renames, &rep))
         {
-            s_pc.tag_status = "Renamed " + std::to_string(baseCount) + " base tags (" +
-                              std::to_string(rep.tagsRenamed) + " tags) and " +
-                              std::to_string(rep.refsUpdated) + " references in " +
-                              std::to_string(rep.sourcesChanged) + " expressions. Click \"Save modified file\" to write it.";
+            s_pc.tag_status = ToString("Renamed %d base tags (%llu tags) and %llu references in %llu expressions. Click \"Save modified file\" to write it.",
+                                        baseCount, rep.tagsRenamed, rep.refsUpdated, rep.sourcesChanged);
             s_pc.tag_errors.clear();
             s_pc.unsaved = true;                            // enables "Save modified file"
             CdTagIndexBuild(s_pc.root, &s_pc.tags.data);    // names changed -> rebuild
@@ -3261,23 +3096,9 @@ static void CrimsonTagsPanel()
             ImGui::TableNextRow();
             ImGui::PushID(r);
 
-            switch (state[r])
-            {
-                case TagRowState_Changed:
-                {
-                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(40, 110, 60, 90));
-                } break;
-                case TagRowState_NotInPlc:
-                {
-                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(150, 110, 30, 100));
-                } break;
-                case TagRowState_Invalid:
-                case TagRowState_Duplicate:
-                {
-                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, IM_COL32(150, 40, 40, 110));
-                } break;
-                default: break;
-            }
+            const CrimsonTagRowStyle& st = s_tagRowStyle[state[r]];
+            if (st.bg)
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, st.bg);
 
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
@@ -3314,19 +3135,8 @@ static void CrimsonTagsPanel()
                         pasteAt = editPos;                  // handled after the loop
                     }
                 }
-                if (state[r] == TagRowState_Invalid && ImGui::IsItemHovered())
-                {
-                    ImGui::SetTooltip("Base tag name only: letters, digits, _ and : (no '.', '[', ']' or ',').");
-                }
-                else if (state[r] == TagRowState_Duplicate && ImGui::IsItemHovered())
-                {
-                    ImGui::SetTooltip("Another base tag already has (or will get) this name.");
-                }
-                else if (state[r] == TagRowState_NotInPlc && ImGui::IsItemHovered())
-                {
-                    ImGui::SetTooltip("This name is not in the PLC tag file. The rename is allowed,\n"
-                                      "but Crimson will not find the tag unless the PLC has it.");
-                }
+                if (ImGui::IsItemHovered() && st.tooltip)
+                    ImGui::SetTooltip(st.tooltip);
             }
             else
             {
@@ -3405,11 +3215,10 @@ static void CrimsonTagsPanel()
             s_tagPaste.lines.push_back(lines[n]);
         }
         ImGui::ClearActiveID();                             // stop editing the pasted-into box
-        s_pc.tag_status = "Pasted " + std::to_string(n) + " line(s) starting at " +
-                          rows[editable[pasteAt]].base + ".";
+        s_pc.tag_status = ToString("Pasted %i line(s) starting at %i.", n, rows[editable[pasteAt]].base);
         if (n < lines.size())
         {
-            s_pc.tag_status += " " + std::to_string(lines.size() - n) + " line(s) did not fit (past the last row).";
+            s_pc.tag_status += ToString(" %i line(s) did not fit (past the last row).", lines.size() - n);
         }
     }
 }
@@ -3447,7 +3256,6 @@ void CrimsonImGui(CrimsonData& data)
     }
     ImGui::EndChild();
 
-    //if (FlagIntersects(s_pc.tags.state, AsyncStatus_Completed))
     {
 #define TAGADD_TITLE "Crimson Tags"
         if (ImGui::BeginChild(TAGADD_TITLE, { 0, 0 }, true, section_flags))
