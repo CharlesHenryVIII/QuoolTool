@@ -103,7 +103,11 @@ TagType GetModbusType(const char* s)
         const char* type_s = StringFindLast(past_array, ' ') + 1; //"+ 1" gets us past the '['
         return GetModbusType(type_s);
     }
-    VALIDATE_VM(i != TagType_Count, r, LogLevel_Error, "Failed to get Modbus Type from: '%s'", s);
+    if (i == TagType_Count)
+    {
+        LOG(LogLevel_Warning, "Failed to get Modbus Type from: '%s'", s);
+        return TagType_Count;
+    }
     return r;
 }
 
@@ -174,7 +178,11 @@ struct ParseXMLJob : Job
     void RunJob() override
     {
         ZoneScopedN("ParseXMLJob");
-        VALIDATE_M(!filepath.empty(), LogLevel_Warning, "Invalid filepath to parse XML");
+        if (filepath.empty() || !FileExists(ToString(filepath).c_str()))
+        {
+            LOG(LogLevel_Info, "Invalid filepath to parse XML");
+            return;
+        }
 
         s_parse.xml.Start();
         s_parse.xml.data = {};
@@ -263,7 +271,8 @@ void ModiconImGui(ModiconData& data)
             job->filepath = data.file;
             Threading::GetInstance().SubmitJob(job);
             };
-        ImguiFilePath("Modicon XSY File", "Please select the XSY file to modify", &data.file, SysFileNavigationFlags_OnlyFiles, func);
+        std::string filters[] = { "XSY" };
+        ImguiFilePath("Modicon XSY File", "Please select the XSY file to modify", &data.file, SysFileNavigationFlags_OnlyFiles, func, CreateArrayView(filters));
     }
     ImGui::EndChild();
 
