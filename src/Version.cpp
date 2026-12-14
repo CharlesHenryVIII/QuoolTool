@@ -1,7 +1,7 @@
 #include "Version.h"
 #include "CashUtil.h"
 
-Version g_version = { .major = 1, .minor = 9 };
+Version g_version = { .major = 1, .minor = 10 };
 
 const char* Version::AsTagString(Arena* arena) const
 {
